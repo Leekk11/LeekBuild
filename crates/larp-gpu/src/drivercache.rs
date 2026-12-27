@@ -849,8 +849,24 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         };
         let retrim = take_retrim(look) | take_critical(&CRITICAL, look, ram_low);
         let done = &mut state.done;
-        let views = find();
-        done.retain(|view| views.contains(view));
+        // On scheduled gameplay looks (2..=LOOKS) with no retrim and no new
+        // pipeline-creation wakeups, verify the already-trimmed DXCache views
+        // directly in O(views) instead of walking the full 64-bit address
+        // space at IDLE priority (which took 2-4 s mid-gameplay).
+        let fast_unchanged = trim
+            && look.is_some_and(|n| n >= 2)
+            && !retrim
+            && !early
+            && !done.is_empty()
+            && !PENDING.load(Ordering::Acquire)
+            && views_still_mapped(done);
+        let views = if fast_unchanged {
+            done.clone()
+        } else {
+            let found = find();
+            done.retain(|view| found.contains(view));
+            found
+        };
         let headroom = || crate::pipeline::avail_memory_headroom().map(|(c, p)| (c >> 20, p >> 20));
         let before_trim = (trial && early).then(headroom).flatten();
         let mapped_mb = last_mapped_mb();
@@ -980,6 +996,18 @@ fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_I
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     (unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0).then_some(m)
+}
+
+fn views_still_mapped(views: &[CacheView]) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED};
+    views.iter().all(|v| {
+        let Some(m) = query(v.base) else { return false };
+        if m.State != MEM_COMMIT || m.Type != MEM_MAPPED || m.AllocationBase as usize != v.base {
+            return false;
+        }
+        let end = skip_allocation(v.base, v.base.saturating_add(m.RegionSize));
+        end.saturating_sub(v.base) == v.len
+    })
 }
 
 fn mapped_path(at: usize) -> Option<String> {

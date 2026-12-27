@@ -25,7 +25,12 @@ impl LaunchContext {
         Ok(Self)
     }
     pub(crate) fn child(&self, c: &Config, root: &Path, _: Kind) -> Command {
-        let mut cmd = command(&c.paths.larp_exe);
+        let exe = if c.launch.nomesh {
+            root.join("leek_build_nomesh.exe")
+        } else {
+            c.paths.larp_exe.clone()
+        };
+        let mut cmd = command(&exe);
         cmd.current_dir(root);
         for (key, _) in std::env::vars_os() {
             if crate::process::is_managed_larp_env(&key.to_string_lossy().to_ascii_uppercase()) {

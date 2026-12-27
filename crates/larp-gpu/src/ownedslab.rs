@@ -551,8 +551,10 @@ pub(crate) fn sweep() {
         (2_000, 60)
     } else if crate::cardmem::tight_budget() {
         (10_000, 300)
+    } else if crate::heaps::low_ram() {
+        (15_000, 450)
     } else {
-        return;
+        (30_000, 900)
     };
     let idle = |stamp| crate::host::long_ago(stamp, ms, frames);
     if reuse_enabled() {

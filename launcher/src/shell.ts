@@ -853,6 +853,17 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       redrawFilteredSettings()
       break
     }
+    case 'toggle-nomesh': {
+      if (state.process?.active || state.starting || state.stopping) break
+      const next = !state.config.launch.nomesh
+      state.config.launch.nomesh = next
+      updateActionbar()
+      setNotice(next
+        ? 'Режим NoMesh (AMD RX 5000 / RDNA 1) включён — используется отдельный кэш шейдеров.'
+        : 'Режим NoMesh выключен — используется стандартное ядро Leek Build.')
+      await saveConfig(next ? 'NoMesh (AMD RX 5000): Вкл' : 'NoMesh: Выкл')
+      break
+    }
     case 'toggle-vram':
       toggleVramDetails()
       break

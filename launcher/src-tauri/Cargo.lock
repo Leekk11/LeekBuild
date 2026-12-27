@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "leek_build-launcher"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "anyhow",
  "quick-xml",

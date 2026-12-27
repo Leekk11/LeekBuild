@@ -37,7 +37,7 @@ export function renderGraphicsTop(fit: ConfigFit): string {
     hw?.vramBytes ? `${formatBytes(hw.vramBytes)} VRAM` : '',
     hw?.logicalCores ? `${hw.logicalCores}T CPU` : '',
   ].filter(Boolean).join(' · ')
-  const appVer = state.boot?.appVersion || '1.0.5'
+  const appVer = state.boot?.appVersion || '1.0.7'
   return `<div class="verdict lb-hero">
       <div class="lb-hero-grid" aria-hidden="true"></div>
       <svg class="lb-hero-skyline" viewBox="0 0 340 120" fill="none" aria-hidden="true">

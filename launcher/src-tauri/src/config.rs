@@ -120,6 +120,9 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// Run the bundled NoMesh compute-emulation core (`leek_build_nomesh.exe`)
+    /// for AMD RX 5000 (RDNA 1) and other GPUs without hardware Mesh Shaders.
+    pub nomesh: bool,
 }
 
 impl LaunchOptions {
@@ -130,6 +133,7 @@ impl LaunchOptions {
         let defaults = Self::default();
         Self {
             mfg_unlocker: defaults.mfg_unlocker,
+            nomesh: defaults.nomesh,
             ultimate_edition: defaults.ultimate_edition,
             vice_city_pack: defaults.vice_city_pack,
             game_language: defaults.game_language,
@@ -147,6 +151,7 @@ impl LaunchOptions {
     pub(crate) fn with_local_from(&self, local: &Self) -> Self {
         Self {
             mfg_unlocker: local.mfg_unlocker.clone(),
+            nomesh: local.nomesh,
             ultimate_edition: local.ultimate_edition,
             vice_city_pack: local.vice_city_pack,
             game_language: local.game_language.clone(),
@@ -199,6 +204,7 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
+            nomesh: false,
         }
     }
 }

@@ -223,6 +223,15 @@ fn build_for_adapter(
     } = adapter;
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
+    if config.launch.nomesh {
+        let nomesh_exe = root.join("leek_build_nomesh.exe");
+        if !nomesh_exe.is_file() {
+            anyhow::bail!(
+                "NoMesh core executable ({}) is missing. Reinstall or update Leek Build.",
+                nomesh_exe.display()
+            );
+        }
+    }
     if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
         anyhow::bail!(reason);
     }
@@ -243,7 +252,14 @@ fn build_for_adapter(
 
     // Both run and prepare-shaders open this subdirectory. A valid cache
     // root can still contain a file or an inaccessible folder named shaders.
-    let shaders = config::writable_dir(&paths.cache_dir.join("shaders"))?;
+    // Isolate NoMesh mode into its own cache subfolder so standard shader-key
+    // caches are never mixed or invalidated when toggling NoMesh on/off.
+    let effective_cache_dir = if config.launch.nomesh {
+        paths.cache_dir.join("nomesh")
+    } else {
+        paths.cache_dir.clone()
+    };
+    let shaders = config::writable_dir(&effective_cache_dir.join("shaders"))?;
     if write {
         fs::create_dir_all(&shaders).with_context(|| {
             format!("Creating the shader cache directory: {}", shaders.display())
@@ -251,8 +267,20 @@ fn build_for_adapter(
     }
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
-        .env("LARP_CACHE_DIR", &paths.cache_dir);
-    let shader_replace = crate::pcsetup::resolve_shader_replace_dir(config, root);
+        .env("LARP_CACHE_DIR", &effective_cache_dir);
+    let shader_replace = if config.launch.nomesh {
+        let nomesh_sr = root.join("shader-replace-nomesh");
+        if nomesh_sr.is_dir() {
+            Some(nomesh_sr)
+        } else {
+            anyhow::bail!(
+                "Missing 'shader-replace-nomesh' folder next to the core executable ({}). Reinstall or update Leek Build.",
+                nomesh_sr.display()
+            );
+        }
+    } else {
+        crate::pcsetup::resolve_shader_replace_dir(config, root)
+    };
     let Some(dir) = shader_replace else {
         #[cfg(target_os = "linux")]
         anyhow::bail!(

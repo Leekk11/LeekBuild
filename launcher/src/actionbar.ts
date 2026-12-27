@@ -27,6 +27,10 @@ function actionbar(): string {
       <input type="checkbox" id="play-after">${tx('Play when done')}
     </label>
     <div class="key-hints" id="key-hints"></div>
+    <button type="button" class="lb-nomesh-btn" id="nomesh-toggle" data-action="toggle-nomesh" aria-pressed="false" title="Режим NoMesh — эмуляция Mesh Shaders для AMD RX 5000 (RDNA 1) и видеокарт без аппаратных Mesh Shaders">
+      <span class="lb-nomesh-dot" aria-hidden="true"></span>
+      <span id="nomesh-toggle-label">NoMesh · RX 5000</span>
+    </button>
     <button type="button" class="lb-tg-btn" data-action="open-link" data-link="telegram" title="https://t.me/leek_channel">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M21.9 4.2 18.6 19.8c-.25 1.1-.9 1.38-1.82.86l-5.04-3.72-2.43 2.34c-.27.27-.5.5-1.02.5l.36-5.13 9.35-8.44c.41-.36-.09-.56-.63-.2L5.82 13.28.86 11.73c-1.08-.34-1.1-1.08.23-1.6L20.47 2.66c.9-.33 1.68.21 1.43 1.54Z"/></svg>
       <span>@leek_channel</span>
@@ -55,7 +59,9 @@ function statusText(): [string, string] {
   const warning = gameFileWarning()
   if (warning) return [warning, [t('System'), t('Health')].join(' → ')]
   const preset = graphicsPresets().find(matchesPreset)
-  return [t('Ready to play'), [preset ? t(preset.label) : t('Custom'), graphicsSummary()].join(listSeparator())]
+  const parts = [preset ? t(preset.label) : t('Custom'), graphicsSummary()]
+  if (state.config.launch.nomesh) parts.unshift('NoMesh (RX 5000)')
+  return [t('Ready to play'), parts.join(listSeparator())]
 }
 
 function activityText(): string {
@@ -119,6 +125,23 @@ function updateActionbar(): void {
   more.hidden = active
   more.disabled = blocked
   more.classList.toggle('primary', !main.disabled)
+  const nomeshBtn = el<HTMLButtonElement>('nomesh-toggle')
+  if (nomeshBtn) {
+    const on = !!state.config.launch.nomesh
+    const hw = state.hardware
+    const recommended = !!hw && hw.arch === 'unknown' && /RX\s*5\d{3}|RX\s*[45]\d0|Vega|Radeon\s*VII|GTX\s*10\d{2}/i.test(hw.gpu ?? '')
+    nomeshBtn.setAttribute('aria-pressed', String(on))
+    nomeshBtn.classList.toggle('is-active', on)
+    nomeshBtn.classList.toggle('is-recommended', !on && recommended)
+    nomeshBtn.disabled = active || state.starting || state.stopping || state.updateInstalling
+    const lbl = el('nomesh-toggle-label')
+    if (lbl) lbl.textContent = on ? 'NoMesh: ВКЛ' : 'NoMesh · RX 5000'
+    nomeshBtn.title = on
+      ? 'Режим NoMesh активен (AMD RX 5000 / RDNA 1, отдельный кэш шейдеров). Нажмите, чтобы вернуть стандартное ядро.'
+      : recommended
+        ? 'Рекомендуется для вашей видеокарты (нет аппаратных Mesh Shaders). Включите NoMesh для AMD RX 5000 / RDNA 1.'
+        : 'Режим NoMesh — эмуляция Mesh Shaders для AMD RX 5000 (RDNA 1) и карт без DX12 Ultimate.'
+  }
   if (active) el('launch-menu')?.hidePopover()
   const now = el('launch-now')
   if (now) now.textContent = joining ? t('Play now') : shadersReady() ? t('Play') : t('Play now (may stutter)')

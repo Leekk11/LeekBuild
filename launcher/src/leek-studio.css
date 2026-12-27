@@ -306,6 +306,53 @@
   color: var(--fg);
   border-color: var(--border-strong);
 }
+.lb-nomesh-btn {
+  height: 40px;
+  padding: 0 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.lb-nomesh-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+.lb-nomesh-btn .lb-nomesh-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--fg-muted) 55%, transparent);
+  transition: background-color 0.14s ease, box-shadow 0.14s ease;
+}
+.lb-nomesh-btn.is-active {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 68%, transparent);
+  color: var(--fg);
+  box-shadow: 0 0 18px -6px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.lb-nomesh-btn.is-active .lb-nomesh-dot {
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
+}
+.lb-nomesh-btn.is-recommended {
+  border-color: rgba(245, 158, 11, 0.72);
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.12);
+  box-shadow: 0 0 16px -6px rgba(245, 158, 11, 0.65);
+}
+.lb-nomesh-btn.is-recommended .lb-nomesh-dot {
+  background: #f59e0b;
+  box-shadow: 0 0 9px #f59e0b;
+}
 .lb-frame #topbar-launch {
   background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 78%, #fff));
   font-weight: 800;

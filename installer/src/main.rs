@@ -57,7 +57,7 @@ fn can_write_dir(dir: &Path) -> bool {
 }
 
 fn stop_running_processes() {
-    for img in ["leek_build-launcher.exe", "leek_build.exe"] {
+    for img in ["leek_build-launcher.exe", "leek_build.exe", "leek_build_nomesh.exe"] {
         let _ = Command::new("taskkill.exe")
             .args(["/F", "/IM", img])
             .creation_flags(CREATE_NO_WINDOW)
@@ -82,10 +82,12 @@ fn extract_payload(dest: &Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(PAYLOAD_ZIP))
         .map_err(|e| format!("Повреждён встроенный архив: {e}"))?;
 
-    // Replace shader-replace cleanly so no stale shaders remain across updates.
-    let sr = dest.join("shader-replace");
-    if sr.exists() {
-        let _ = fs::remove_dir_all(&sr);
+    // Replace shader-replace folders cleanly so no stale shaders remain across updates.
+    for folder in ["shader-replace", "shader-replace-nomesh"] {
+        let sr = dest.join(folder);
+        if sr.exists() {
+            let _ = fs::remove_dir_all(&sr);
+        }
     }
 
     for i in 0..archive.len() {

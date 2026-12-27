@@ -114,10 +114,12 @@ fn ranked(samples: &[u32], index: usize) -> u32 {
 }
 
 /// Leave the title in control until the median gap exceeds its interval
-/// by 6%. Bound the mean by 120% of the median to limit the influence of
-/// a few slow frames on the initial target.
+/// by 6%. Skip engaging adaptive blocking-flip holds when the player chose an
+/// unlocked high cap (>= 100 FPS, `title_us <= 10_000`), avoiding added mouse
+/// input lag when running freely below the cap. Bound the mean by 120% of the
+/// median to limit the influence of a few slow frames on the initial target.
 fn engage(gaps: &[u32], title_us: u32) -> Option<u32> {
-    if gaps.is_empty() {
+    if gaps.is_empty() || title_us <= 10_000 {
         return None;
     }
     let median = f64::from(ranked(gaps, gaps.len() / 2));
@@ -653,6 +655,8 @@ mod tests {
         // Never slower than 20 frames a second; nothing from no frames.
         assert_eq!(engage(&[90_000; 30], 16_667), Some(50_000));
         assert_eq!(engage(&[], 16_667), None);
+        // Unlocked 120 FPS cap (8,333 us) stays unheld to avoid mouse latency.
+        assert_eq!(engage(&[40_000; 30], 8_333), None);
     }
 
     #[test]
