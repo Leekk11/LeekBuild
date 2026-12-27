@@ -3489,19 +3489,13 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     original(owner, band)
 }
 
-/// On by default so sub-30/60 FPS frames keep upgrading road and building
-/// mips in real time; `frame::mip_limits` drops back to 1x under VRAM/RAM
-/// pressure. `LARP_ADAPTIVE_MIP_LIMITS=0`/`off`/`false`/`no` restores native.
-fn adaptive_mip_limits(raw: Option<&str>) -> bool {
-    !raw.map(str::trim).is_some_and(|v| {
-        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
-    })
-}
-
 /// Install one eligibility detour for adaptive limits and/or diagnostics.
 /// Only diagnostics follow the other decisions. Call before the title runs.
+/// Opt-in (`LARP_ADAPTIVE_MIP_LIMITS=1`) because scaling mip job limits on
+/// every slow frame can saturate shared DirectStorage streaming on 6-core
+/// hosts and delay pedestrian/vehicle LODs and minimap radar tiles.
 pub fn mip_counts(blake3_hex: &str, base: usize) {
-    let adaptive = adaptive_mip_limits(std::env::var("LARP_ADAPTIVE_MIP_LIMITS").ok().as_deref());
+    let adaptive = std::env::var("LARP_ADAPTIVE_MIP_LIMITS").as_deref() == Ok("1");
     if !adaptive && !cfg!(feature = "diagnostics") {
         return;
     }

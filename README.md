@@ -12,13 +12,13 @@
 ## Скачать
 
 - **Официальный сайт:** [leekbuild.site](https://leekbuild.site/)
-- **Установщик Windows (.exe):** `LeekBuild-1.0.5-Setup.exe` — [GitHub Releases](https://github.com/Leekk11/LeekBuild/releases/latest)
-- **Portable-архив (.zip):** `leek-build-1.0.5-win64.zip` — [GitHub Releases](https://github.com/Leekk11/LeekBuild/releases/latest)
+- **Установщик Windows (.exe):** `LeekBuild-1.0.6-Setup.exe` — [GitHub Releases](https://github.com/Leekk11/LeekBuild/releases/latest)
+- **Portable-архив (.zip):** `leek-build-1.0.6-win64.zip` — [GitHub Releases](https://github.com/Leekk11/LeekBuild/releases/latest)
 - **Новости и канал обновлений:** [@leek_channel](https://t.me/leek_channel)
 
 ---
 
-## Главные возможности (v1.0.5)
+## Главные возможности (v1.0.6)
 
 ### Лаунчер Leek Build Studio
 - **Автоадаптация под железо ПК:** автоматическое определение видеокарты, бюджета VRAM, числа потоков CPU и аппаратной поддержки **DirectX 12 Mesh Shaders** (с предупреждением для старых карт).
@@ -28,7 +28,7 @@
 - **Встроенный менеджер сохранений и модов:** авто-бэкап сохранений перед заменой, управление `shader-replace`, `Rain Fix`, `DLSS INT8`, `Ultrawide / No Letterbox`.
 
 ### Оптимизации ядра (`leek_build.exe`, x86-64-v3 + Fat LTO)
-- **Стриминг текстур:** по умолчанию включены `LARP_ADAPTIVE_MIP_LIMITS` (до 4× скорости апгрейда мипов дорог и зданий при езде) и `LARP_STREAM_BURST`, пул GPU-детайла увеличен с `4 → 6` арен, батчинг подготовки мипов `MIN_BATCH = 16`, кэш `DirectStorage` активируется от `4–6 ГиБ` свободного места на диске с 3 основными воркерами на 6-ядерных CPU.
+- **Стриминг текстур и моделей (хотфикс 1.0.6):** исправлено голодание очереди DirectStorage при `frame_rate = 120` (устранены «пластилиновые» NPC/машины и синяя миникарта: `LARP_ADAPTIVE_MIP_LIMITS` переведён в безопасный opt-in `=1` с нижней границей 60 FPS, `MIN_BATCH = 64`). Включены `LARP_STREAM_BURST`, 6 GPU-арен детайла и кэш `DirectStorage` от `4–6 ГиБ` свободного места с 3 основными воркерами на 6-ядерных CPU.
 - **Оптимизация под 16 ГБ ОЗУ:** исправлен ложный сброс стриминга мипов и 192-МБ `inflate_cache` при свободном commit ≥ 2 ГиБ; порог `drivercache retrim` снижен до 512 МиБ (убраны подвисания по 600–850 мс во время езды); перенесены патчи экономии ОЗУ и VRAM (`mimalloc`, кучи 16 МиБ, ленивые `depth-UAV`, точный учёт 2-МиБ выравнивания NVIDIA).
 - **Стабильность GPU:** исправлена гонка первого бинда сырых PSO (`SetPipelineState` / `0xC0000005` на NVIDIA), кэшированы `BindNeeds` и lock-free `CardBefore`.
 - **Совместимость кэша шейдеров:** сохранён `shader-key = 683148c121b73f9a`.
@@ -50,7 +50,7 @@
 
 ## Быстрый старт
 
-1. Скачай **`LeekBuild-1.0.5-Setup.exe`** (устанавливает лаунчер в `C:\LeekBuild` и создаёт ярлык на рабочем столе) или распакуй **`leek-build-1.0.5-win64.zip`** в папку на SSD.
+1. Скачай **`LeekBuild-1.0.6-Setup.exe`** (устанавливает лаунчер в `C:\LeekBuild` и создаёт ярлык на рабочем столе) или распакуй **`leek-build-1.0.6-win64.zip`** в папку на SSD.
 2. Запусти `leek_build-launcher.exe`, перейди в **Настройки → Лаунчер → Папки** и укажи путь к папке с игрой (`game_scarlett_master.exe`).
 3. В разделе **Настройки → Графика** выбери профиль (для 16 ГБ ОЗУ и RTX 3060 рекомендуется **Series S** + **DLSS Качество** + **Лимит 120 FPS**; для дополнительного прироста на 6-ядерных CPU снизь дальность прорисовки до `60–70%` и плотность трафика/толпы до `50–65%`).
 4. Нажми **ИГРАТЬ**.

@@ -70,8 +70,10 @@ fn sample(previous: &mut Option<Sample>, at: Instant, target: Duration, pressure
         return NATIVE;
     }
     // Nearest quarter absorbs pacing jitter and rounded periods (e.g.
-    // 50,000 us at 16,667 us per frame is three frames).
-    let period = target.as_nanos();
+    // 50,000 us at 16,667 us per frame is three frames). Floor the pacing
+    // period at 60 FPS (16,667 us) so an unlocked 120 FPS cap never turns a
+    // 25-30 FPS frame into a permanent 4x mip flood.
+    let period = target.max(Duration::from_micros(16_667)).as_nanos();
     let quarters = ((elapsed.as_nanos() * 4 + period / 2) / period).min(16) as u32;
     if quarters <= NATIVE {
         return NATIVE;

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Leek Build 1.0.5 — новый лаунчер и ядро для Windows</title>
-  <meta name="description" content="Leek Build 1.0.5 — open-source лаунчер нового дизайна и оптимизированное ядро для Windows с адаптивным стримингом текстур, фиксом 16 ГБ ОЗУ и автообновлениями OTA с leekbuild.site." />
+  <title>Leek Build 1.0.6 — стабильный хотфикс и новый лаунчер для Windows</title>
+  <meta name="description" content="Leek Build 1.0.6 — стабильный хотфикс стриминга моделей и миникарты, обновлённый лаунчер Leek Build Studio и автообновления OTA с leekbuild.site." />
   <meta name="theme-color" content="#0e1110" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cg fill='%232ec286'%3E%3Cmask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='256' height='256'%3E%3Crect width='256' height='256' fill='white'/%3E%3Cpath fill='black' d='M68 58h36v106h84v34H68V58zm62 84l58-84h-40l-34 52v32h16z'/%3E%3C/mask%3E%3Crect mask='url(%23m)' x='12' y='12' width='232' height='232' rx='52'/%3E%3C/g%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -608,7 +608,7 @@
           </g>
         </svg>
         <span>Leek Build</span>
-        <span class="brand-ver" data-bind="versionBadge">1.0.5</span>
+        <span class="brand-ver" data-bind="versionBadge">1.0.6</span>
       </a>
 
       <nav class="topnav" aria-label="Навигация">
@@ -624,14 +624,14 @@
     <!-- ---------- Hero / Download ---------- -->
     <section class="intro" id="download">
       <div class="intro-meta">Windows 10 / 11 x64 · установщик .exe + portable · open-source · OTA с leekbuild.site</div>
-      <h1>Leek Build <span data-bind="version">1.0.5</span></h1>
+      <h1>Leek Build <span data-bind="version">1.0.6</span></h1>
       <p class="intro-lead">
-        Обновлённый open-source лаунчер Leek Build Studio и оптимизированное ядро для Windows. В 1.0.5 добавлен новый интерфейс с автоматической адаптацией под железо ПК, 5 палитрами в 1 клик, активными OTA-обновлениями с <code>leekbuild.site</code>, ускоренным стримингом текстур (до 4×) и фиксом фризов на 16 ГБ ОЗУ.
+        Стабильный релиз с обновлённым open-source лаунчером Leek Build Studio и оптимизированным ядром для Windows. В 1.0.6 исправлено голодание очереди DirectStorage при 120 FPS (устранены «пластилиновые» NPC/машины и синяя миникарта), сохранены фикс 16 ГБ ОЗУ, новый интерфейс и автообновления OTA с <code>leekbuild.site</code>.
       </p>
 
       <div class="action-row">
         <a class="btn-dl" id="dl-btn" data-bind-href="setupUrl" download>
-          Скачать Leek Build <span data-bind="version">1.0.5</span> (.exe)
+          Скачать Leek Build <span data-bind="version">1.0.6</span> (.exe)
         </a>
         <a class="btn-secondary" id="zip-btn" data-bind-href="downloadUrl" download>
           Portable (.zip)
@@ -652,7 +652,7 @@
         <span data-bind="archiveSize">25.68 МБ (win64.zip)</span>
         <span data-bind="sourceSize">22.7 МБ (src.zip)</span>
         <span>сборка x86-64-v3 (AVX2) + Fat LTO</span>
-        <span>build 0c17fc70063f</span>
+        <span>build ab400a5085e5</span>
         <span>shader-key 683148c121b73f9a</span>
       </div>
 
@@ -660,28 +660,28 @@
         <summary>Состав архивов и SHA-256 хеши файлов</summary>
         <div class="hash-table">
           <div class="hash-line">
-            <span class="fname">LeekBuild-1.0.5-Setup.exe (26.04 МБ)</span>
-            <span class="fsum" id="sum-setup">7C635B902FEAE4BF2EBB4B7D6F75639076B47E64873EA78578EAA998AA0074AD</span>
+            <span class="fname">LeekBuild-1.0.6-Setup.exe (26.04 МБ)</span>
+            <span class="fsum" id="sum-setup">B7F8DF19B728EAE8A71494DD2CBB8B9D02EFC73EFB5B84C9CF92DF1CE2F0BCDB</span>
             <button type="button" class="copy-mini" data-copy="sum-setup">Копировать</button>
           </div>
           <div class="hash-line">
-            <span class="fname">leek-build-1.0.5-win64.zip (25.68 МБ)</span>
-            <span class="fsum" id="sum-win64">035383AD29F235286C747FE389C37BD3C9E5465E041D9BC7A37B4F5A6DA3ECFC</span>
+            <span class="fname">leek-build-1.0.6-win64.zip (25.68 МБ)</span>
+            <span class="fsum" id="sum-win64">7EEB27ED03A734D3AB9FD5415A32221DEAE02B39F8289460CF19A926C801E948</span>
             <button type="button" class="copy-mini" data-copy="sum-win64">Копировать</button>
           </div>
           <div class="hash-line">
-            <span class="fname">leek-build-1.0.5-src.zip (<span data-bind="sourceSizeShort">22.7 МБ</span>)</span>
-            <span class="fsum" id="sum-src">A30A7B7067F619CE7368AF9A25B294A2B3D33348807F5D1134B0E8136E53C3F1</span>
+            <span class="fname">leek-build-1.0.6-src.zip (<span data-bind="sourceSizeShort">22.9 МБ</span>)</span>
+            <span class="fsum" id="sum-src">33F0F088FA4C482D227A1CBFDBA109B1B7C78B97B473A387BFC6B4D09BAFA457</span>
             <button type="button" class="copy-mini" data-copy="sum-src">Копировать</button>
           </div>
           <div class="hash-line">
-            <span class="fname">leek_build.exe (37.95 МБ)</span>
-            <span class="fsum" id="sum-core">D310FFCA062C8D432831D573EBA8D55BEB8995009806F12322833C141BE378E3</span>
+            <span class="fname">leek_build.exe (37.94 МБ)</span>
+            <span class="fsum" id="sum-core">43D96CA06053598052171EDA6F9FB5F3FC416EAD9534DC892461C5A974059A34</span>
             <button type="button" class="copy-mini" data-copy="sum-core">Копировать</button>
           </div>
           <div class="hash-line">
             <span class="fname">leek_build-launcher.exe (19.00 МБ)</span>
-            <span class="fsum" id="sum-launcher">84720C4DC43F807858B738910E070127C1D543C0D6122E87CDFB26D1FDC5DE8E</span>
+            <span class="fsum" id="sum-launcher">162DF36A11EBB7ECD8414B1BA093652ED6CA8E0441557E89E41E4CC775F7DD8E</span>
             <button type="button" class="copy-mini" data-copy="sum-launcher">Копировать</button>
           </div>
           <div class="hash-line">
@@ -695,10 +695,17 @@
 
     <!-- ---------- Changelog ---------- -->
     <section class="sec" id="changes">
-      <h2 class="sec-title">Что нового в 1.0.5</h2>
-      <p class="sec-note">Новый лаунчер Leek Build Studio, активные OTA-обновления, ускоренный стриминг текстур и фиксы под 16 ГБ ОЗУ + всё из 1.0.1. Кэш шейдеров <code>683148c121b73f9a</code> полностью совместим.</p>
+      <h2 class="sec-title">Что нового в 1.0.6</h2>
+      <p class="sec-note">Стабильный хотфикс стриминга моделей и миникарты + новый лаунчер Leek Build Studio и фиксы 16 ГБ ОЗУ из 1.0.5. Кэш шейдеров <code>683148c121b73f9a</code> полностью совместим.</p>
 
       <div class="chg-list">
+        <div class="chg-row">
+          <span class="tag">HOTFIX 1.0.6</span>
+          <div class="chg-body">
+            <strong>Фикс «пластилиновых» NPC, LOD машин и синей миникарты</strong>
+            <p>Исправлен баг 1.0.5, когда <code>LARP_ADAPTIVE_MIP_LIMITS</code> при <code>frame_rate=120</code> заливал очередь DirectStorage 4× потоком мипов и вытеснял загрузку моделей пешеходов, транспорта и тайлов миникарты. Флаг возвращён в безопасный opt-in (<code>=1</code>) с нижней границей 60 FPS, а <code>prepare_burst MIN_BATCH</code> возвращён к 64 для снятия конкуренции на 6-ядерных CPU.</p>
+          </div>
+        </div>
         <div class="chg-row">
           <span class="tag ui">STUDIO UI</span>
           <div class="chg-body">
@@ -862,7 +869,7 @@
 
   <footer>
     <div class="wrap foot-row">
-      <div><span data-bind="domain">leekbuild.site</span> · Leek Build <span data-bind="version">1.0.5</span></div>
+      <div><span data-bind="domain">leekbuild.site</span> · Leek Build <span data-bind="version">1.0.6</span></div>
       <div>
         <a data-bind-href="githubUrl" target="_blank" rel="noopener noreferrer">GitHub</a> ·
         <a data-bind-href="telegramUrl" target="_blank" rel="noopener noreferrer" data-bind="telegramHandle">@leek_channel</a>
@@ -876,14 +883,14 @@
     // Настройки сайта — меняй ссылки и домен здесь:
     const SITE_CONFIG = {
       domain: 'leekbuild.site',
-      version: '1.0.5',
+      version: '1.0.6',
       setupSize: '26.04 МБ (Setup.exe)',
       archiveSize: '25.68 МБ (win64.zip)',
       sourceSize: '22.9 МБ (src.zip)',
       sourceSizeShort: '22.9 МБ',
-      setupUrl: '/releases/LeekBuild-1.0.5-Setup.exe',
-      downloadUrl: '/releases/leek-build-1.0.5-win64.zip',
-      sourceUrl: '/releases/leek-build-1.0.5-src.zip',
+      setupUrl: '/releases/LeekBuild-1.0.6-Setup.exe',
+      downloadUrl: '/releases/leek-build-1.0.6-win64.zip',
+      sourceUrl: '/releases/leek-build-1.0.6-src.zip',
       githubUrl: 'https://github.com/Leekk11/LeekBuild',
       telegramUrl: 'https://t.me/leek_channel',
       telegramHandle: '@leek_channel',

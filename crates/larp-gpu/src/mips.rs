@@ -1627,7 +1627,7 @@ pub fn landed(into: Destination, ok: bool) {
 /// The drain still resolves every reference and owns the command order.
 /// Adapted from larpcity/larp#5698, including VODKA's GPU detile ops.
 pub(crate) fn prepare_burst(ops: &[Op]) {
-    const MIN_BATCH: usize = 16;
+    const MIN_BATCH: usize = 64;
     if ops.len() < MIN_BATCH {
         return;
     }
