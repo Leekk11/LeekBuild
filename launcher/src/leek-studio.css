@@ -1,0 +1,327 @@
+/* ============================================================================
+ * Leek Build Studio 1.0.5 — Flagship Visual Layer
+ * Adapts automatically to the active palette tokens (--bg, --accent, etc.)
+ * and real hardware detected by the Rust backend.
+ * ============================================================================ */
+
+/* Ambient top accent spotlight across the window */
+.lb-frame {
+  position: relative;
+  background: var(--bg);
+}
+.lb-frame::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 250px;
+  background: radial-gradient(58% 100% at 34% 0%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 72%);
+  opacity: 0.65;
+  pointer-events: none;
+  z-index: 0;
+}
+.lb-frame > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Custom sleek scrollbars */
+.lb-frame ::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+.lb-frame ::-webkit-scrollbar-track {
+  background: transparent;
+}
+.lb-frame ::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--fg) 14%, transparent);
+  border-radius: 99px;
+}
+.lb-frame ::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--fg) 26%, transparent);
+}
+
+/* Refined Left Navigation Rail */
+.top.lb-sidebar {
+  width: 232px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--bg-elevated) 92%, var(--accent) 3%), color-mix(in srgb, var(--bg) 96%, #000));
+  border-inline-end: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+}
+
+.top.lb-sidebar .brand-mark {
+  filter: drop-shadow(0 0 12px color-mix(in srgb, var(--accent) 32%, transparent));
+}
+
+.top.lb-sidebar .nv {
+  position: relative;
+  border-radius: 11px;
+  border: 1px solid transparent;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.14s ease;
+}
+
+.top.lb-sidebar .nv[aria-selected='true'] {
+  background: color-mix(in srgb, var(--accent) 13%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+  color: var(--fg);
+  box-shadow: 0 6px 20px -12px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.top.lb-sidebar .nv[aria-selected='true']::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: -14px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 4px 4px 0;
+  background: var(--accent);
+  box-shadow: 0 0 12px var(--accent);
+}
+
+.top.lb-sidebar .nv[aria-selected='true'] .nv-icon {
+  color: var(--accent);
+}
+
+/* Dynamic Hardware Mini-Card in Rail Footer */
+.lb-hw-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 11px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 82%, var(--bg));
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--fg) 5%, transparent);
+}
+.lb-hw-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-subtle);
+}
+.lb-hw-badge {
+  color: var(--accent);
+  font-weight: 700;
+}
+.lb-hw-badge.is-warn {
+  color: var(--warn);
+}
+.lb-hw-gpu {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lb-hw-sub {
+  font-size: 11px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Inline 1-Click Theme Swatches inside Rail Card */
+.lb-swatches {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.lb-swatch {
+  flex: 1;
+  height: 22px;
+  border-radius: 7px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.lb-swatch:hover {
+  transform: translateY(-1px);
+}
+.lb-swatch[aria-pressed='true'] {
+  border-color: var(--fg);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.lb-rail-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg-muted);
+  font: 700 10.5px/1.2 var(--font-sans);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  text-align: start;
+  transition: color 0.14s ease;
+}
+.lb-rail-link:hover {
+  color: var(--fg);
+}
+
+/* Pill-styled Section Tabs Bar */
+.lb-stage #section-tabs.tabs {
+  margin: 0 28px 6px;
+  padding: 4px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-elevated) 88%, var(--bg));
+  border: 1px solid var(--border);
+  width: fit-content;
+  max-width: calc(100% - 56px);
+}
+.lb-stage #section-tabs .tab {
+  border-radius: 8px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.lb-stage #section-tabs .tab[aria-selected='true'] {
+  background: color-mix(in srgb, var(--surface) 96%, var(--accent) 8%);
+  box-shadow: 0 2px 8px -2px #0008, inset 0 0 0 1px var(--border-strong);
+}
+
+/* Studio Hero Banner at top of Graphics Settings */
+.lb-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 16px;
+  padding: 20px 22px 18px;
+  margin-bottom: 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border-strong));
+  background:
+    radial-gradient(75% 120% at 86% 12%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 64%),
+    linear-gradient(135deg, color-mix(in srgb, var(--surface) 92%, var(--bg)), color-mix(in srgb, var(--bg-elevated) 96%, #000));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--accent) 30%, transparent),
+    0 14px 36px -22px #000c;
+}
+.lb-hero-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(color-mix(in srgb, var(--fg) 4%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in srgb, var(--fg) 4%, transparent) 1px, transparent 1px);
+  background-size: 32px 32px;
+  mask-image: radial-gradient(ellipse 90% 90% at 82% 35%, black 15%, transparent 78%);
+  pointer-events: none;
+}
+.lb-hero-skyline {
+  position: absolute;
+  inset-inline-end: -8px;
+  bottom: -2px;
+  width: 340px;
+  height: 120px;
+  opacity: 0.22;
+  pointer-events: none;
+}
+.lb-hero-inner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lb-hero-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.lb-hero-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: color-mix(in srgb, var(--accent) 15%, var(--bg));
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+}
+.lb-hero-hw {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--bg) 65%, transparent);
+  color: var(--fg-muted);
+  border: 1px solid var(--border);
+}
+.lb-hero h1 {
+  margin: 2px 0 0;
+  font-size: clamp(20px, 2.3vw, 26px);
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+.lb-hero .fit-hint,
+.lb-hero .link-btn {
+  margin-top: 2px;
+}
+
+/* Bottom Launch Dock Enhancements */
+.lb-frame .actionbar {
+  backdrop-filter: blur(14px);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--bg-elevated) 92%, transparent), color-mix(in srgb, var(--bg) 98%, #000));
+}
+.lb-dock-pulse {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
+  margin-inline-end: 7px;
+  vertical-align: middle;
+}
+.lb-tg-btn {
+  height: 40px;
+  padding: 0 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.lb-tg-btn:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+.lb-frame #topbar-launch {
+  background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 78%, #fff));
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  box-shadow: 0 8px 24px -8px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.lb-frame #topbar-launch.is-running {
+  background: var(--danger);
+  color: #fff;
+  box-shadow: 0 8px 24px -8px color-mix(in srgb, var(--danger) 65%, transparent);
+}
+
+@media (max-width: 780px) {
+  .lb-hw-card,
+  .lb-swatches,
+  .lb-tg-btn {
+    display: none;
+  }
+}

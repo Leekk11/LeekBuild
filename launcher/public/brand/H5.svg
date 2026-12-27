@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Leek Build"><style>
+@media (prefers-reduced-motion:no-preference){
+.lb-body{transform-origin:128px 128px;animation:lb-seat 340ms cubic-bezier(.2,.82,.22,1) backwards}
+@keyframes lb-seat{from{opacity:0;transform:translateY(14px) scale(.86)}to{opacity:1;transform:none}}
+}
+</style><g class="mark lb-body" fill="#34d399"><mask id="lbcut" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256"><rect width="256" height="256" fill="white"/><path fill="black" d="M68 58h36v106h84v34H68V58zm62 84l58-84h-40l-34 52v32h16z"/></mask><rect x="12" y="12" width="232" height="232" rx="52" mask="url(#lbcut)"/></g></svg>

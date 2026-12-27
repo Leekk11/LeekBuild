@@ -1,0 +1,936 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Leek Build 1.0.5 — новый лаунчер и ядро для Windows</title>
+  <meta name="description" content="Leek Build 1.0.5 — open-source лаунчер нового дизайна и оптимизированное ядро для Windows с адаптивным стримингом текстур, фиксом 16 ГБ ОЗУ и автообновлениями OTA с leekbuild.site." />
+  <meta name="theme-color" content="#0e1110" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cg fill='%232ec286'%3E%3Cmask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='256' height='256'%3E%3Crect width='256' height='256' fill='white'/%3E%3Cpath fill='black' d='M68 58h36v106h84v34H68V58zm62 84l58-84h-40l-34 52v32h16z'/%3E%3C/mask%3E%3Crect mask='url(%23m)' x='12' y='12' width='232' height='232' rx='52'/%3E%3C/g%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+  <style>
+    :root {
+      --bg: #0e1110;
+      --panel: #141917;
+      --panel-2: #1a201d;
+      --line: #232b27;
+      --line-strong: #323e38;
+      --fg: #e7ece9;
+      --muted: #93a098;
+      --dim: #66736b;
+      --accent: #2ec286;
+      --accent-hover: #38d696;
+      --accent-ink: #071710;
+      --link: #7ddcb2;
+      --mono: 'IBM Plex Mono', 'Cascadia Mono', Consolas, monospace;
+      --sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      color-scheme: dark;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      font-size: 15px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      min-height: 100vh;
+      background: var(--bg);
+    }
+
+    ::selection {
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    a {
+      color: var(--link);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      background: none;
+      border: 0;
+      cursor: pointer;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+      color: #cfe0d6;
+    }
+
+    .wrap {
+      width: min(920px, calc(100% - 36px));
+      margin: 0 auto;
+    }
+
+    /* ---------- Top bar ---------- */
+    header.topbar {
+      border-bottom: 1px solid var(--line);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 62px;
+      padding: 10px 0;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--fg);
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .brand:hover {
+      text-decoration: none;
+    }
+
+    .brand svg {
+      width: 24px;
+      height: 24px;
+      display: block;
+    }
+
+    .brand-ver {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      padding: 1px 6px;
+      border: 1px solid var(--line-strong);
+      border-radius: 4px;
+    }
+
+    nav.topnav {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 14px;
+    }
+
+    nav.topnav a {
+      color: var(--muted);
+    }
+
+    nav.topnav a:hover {
+      color: var(--fg);
+      text-decoration: none;
+    }
+
+    nav.topnav a.tg-link {
+      color: var(--fg);
+      font-family: var(--mono);
+      font-size: 13px;
+      padding: 5px 10px;
+      border: 1px solid var(--line-strong);
+      border-radius: 6px;
+      background: var(--panel);
+    }
+
+    nav.topnav a.tg-link:hover {
+      border-color: var(--accent);
+      color: var(--link);
+    }
+
+    /* ---------- Intro / Hero ---------- */
+    .intro {
+      padding: 52px 0 36px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .intro-meta {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--dim);
+      margin-bottom: 14px;
+    }
+
+    .intro h1 {
+      font-size: clamp(30px, 4.6vw, 42px);
+      font-weight: 700;
+      line-height: 1.12;
+      letter-spacing: -0.025em;
+      margin-bottom: 14px;
+    }
+
+    .intro-lead {
+      max-width: 640px;
+      color: var(--muted);
+      font-size: 16px;
+      margin-bottom: 26px;
+    }
+
+    .action-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+
+    .btn-dl {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      height: 44px;
+      padding: 0 20px;
+      border-radius: 8px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 600;
+      font-size: 14.5px;
+      transition: background 0.14s ease;
+    }
+
+    .btn-dl:hover {
+      background: var(--accent-hover);
+      text-decoration: none;
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 44px;
+      padding: 0 16px;
+      border-radius: 8px;
+      background: var(--panel);
+      border: 1px solid var(--line-strong);
+      color: var(--fg);
+      font-weight: 500;
+      font-size: 14px;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+
+    .btn-secondary:hover {
+      background: var(--panel-2);
+      border-color: #45564d;
+      text-decoration: none;
+    }
+
+    .file-facts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 18px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--dim);
+    }
+
+    /* Checksums collapsible */
+    details.hashes {
+      margin-top: 18px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+    }
+
+    details.hashes summary {
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    details.hashes summary:hover {
+      color: var(--fg);
+    }
+
+    .hash-table {
+      border-top: 1px solid var(--line);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .hash-line {
+      display: grid;
+      grid-template-columns: 185px minmax(0, 1fr) auto;
+      gap: 10px;
+      align-items: center;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    .hash-line .fname {
+      color: var(--muted);
+    }
+
+    .hash-line .fsum {
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      user-select: all;
+    }
+
+    .copy-mini {
+      font-family: var(--sans);
+      font-size: 12px;
+      color: var(--muted);
+      padding: 3px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--line-strong);
+      background: var(--panel-2);
+    }
+
+    .copy-mini:hover {
+      color: var(--fg);
+      border-color: var(--accent);
+    }
+
+    /* ---------- Sections ---------- */
+    section.sec {
+      padding: 38px 0;
+      border-bottom: 1px solid var(--line);
+    }
+
+    section.sec:last-of-type {
+      border-bottom: 0;
+    }
+
+    .sec-title {
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      margin-bottom: 6px;
+    }
+
+    .sec-note {
+      color: var(--muted);
+      font-size: 14px;
+      margin-bottom: 22px;
+    }
+
+    /* ---------- Changelog list ---------- */
+    .chg-list {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      overflow: hidden;
+    }
+
+    .chg-row {
+      display: grid;
+      grid-template-columns: 78px minmax(0, 1fr);
+      gap: 14px;
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--line);
+      align-items: baseline;
+    }
+
+    .chg-row:last-child {
+      border-bottom: 0;
+    }
+
+    .tag {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--link);
+      background: rgba(46, 194, 134, 0.1);
+      border: 1px solid rgba(46, 194, 134, 0.25);
+      border-radius: 4px;
+      padding: 2px 6px;
+      text-align: center;
+      justify-self: start;
+    }
+
+    .tag.ram {
+      color: #e9c97a;
+      background: rgba(233, 201, 122, 0.09);
+      border-color: rgba(233, 201, 122, 0.25);
+    }
+
+    .tag.ui {
+      color: #9ec8f0;
+      background: rgba(158, 200, 240, 0.09);
+      border-color: rgba(158, 200, 240, 0.24);
+    }
+
+    .chg-body strong {
+      display: block;
+      font-weight: 600;
+      font-size: 14.5px;
+      margin-bottom: 2px;
+    }
+
+    .chg-body p {
+      color: var(--muted);
+      font-size: 13.8px;
+    }
+
+    /* ---------- Two-column info (Install + Keys/Reqs) ---------- */
+    .two-col {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 24px;
+      align-items: start;
+    }
+
+    ol.install-steps {
+      list-style: none;
+      counter-reset: st;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    ol.install-steps li {
+      counter-increment: st;
+      display: grid;
+      grid-template-columns: 26px minmax(0, 1fr);
+      gap: 12px;
+      align-items: start;
+    }
+
+    ol.install-steps li::before {
+      content: counter(st) ".";
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent);
+      padding-top: 2px;
+    }
+
+    ol.install-steps strong {
+      display: block;
+      font-size: 14.5px;
+      margin-bottom: 2px;
+    }
+
+    ol.install-steps p {
+      color: var(--muted);
+      font-size: 13.8px;
+    }
+
+    .side-box {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      padding: 16px;
+    }
+
+    .side-box + .side-box {
+      margin-top: 14px;
+    }
+
+    .side-box h3 {
+      font-size: 13px;
+      font-family: var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+
+    .kv {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 13.5px;
+    }
+
+    .kv-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 7px;
+      border-bottom: 1px solid rgba(35, 43, 39, 0.7);
+    }
+
+    .kv-row:last-child {
+      padding-bottom: 0;
+      border-bottom: 0;
+    }
+
+    .kv-row span {
+      color: var(--muted);
+    }
+
+    .kv-row b {
+      font-weight: 500;
+      text-align: right;
+    }
+
+    kbd {
+      display: inline-block;
+      min-width: 34px;
+      text-align: center;
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--line-strong);
+      background: var(--panel-2);
+      color: var(--fg);
+    }
+
+    /* ---------- Telegram note ---------- */
+    .tg-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 20px 22px;
+      border: 1px solid var(--line-strong);
+      border-left: 3px solid var(--accent);
+      border-radius: 8px;
+      background: var(--panel);
+    }
+
+    .tg-box h3 {
+      font-size: 16px;
+      font-weight: 600;
+      margin-bottom: 3px;
+    }
+
+    .tg-box p {
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    /* ---------- Footer ---------- */
+    footer {
+      border-top: 1px solid var(--line);
+      padding: 24px 0 36px;
+      color: var(--dim);
+      font-size: 13px;
+    }
+
+    .foot-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .foot-row a {
+      color: var(--muted);
+    }
+
+    .foot-row a:hover {
+      color: var(--fg);
+    }
+
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      padding: 10px 14px;
+      border-radius: 7px;
+      border: 1px solid var(--line-strong);
+      background: var(--panel-2);
+      color: var(--fg);
+      font-size: 13px;
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.16s ease, transform 0.16s ease;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    @media (max-width: 720px) {
+      .two-col {
+        grid-template-columns: 1fr;
+      }
+      .chg-row {
+        grid-template-columns: 1fr;
+        gap: 6px;
+      }
+      .hash-line {
+        grid-template-columns: 1fr auto;
+      }
+      .hash-line .fname {
+        grid-column: 1 / -1;
+      }
+      .tg-box {
+        flex-direction: column;
+        align-items: flex-start;
+      }
+      nav.topnav a:not(.tg-link) {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a href="#" class="brand">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" aria-hidden="true">
+          <g fill="#2ec286">
+            <mask id="m-top" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+              <rect width="256" height="256" fill="white" />
+              <path fill="black" d="M68 58h36v106h84v34H68V58zm62 84l58-84h-40l-34 52v32h16z" />
+            </mask>
+            <rect mask="url(#m-top)" x="12" y="12" width="232" height="232" rx="52" />
+          </g>
+        </svg>
+        <span>Leek Build</span>
+        <span class="brand-ver" data-bind="versionBadge">1.0.5</span>
+      </a>
+
+      <nav class="topnav" aria-label="Навигация">
+        <a href="#changes">Что изменено</a>
+        <a href="#install">Установка</a>
+        <a href="#telegram">Контакты</a>
+        <a class="tg-link" data-bind-href="telegramUrl" data-bind="telegramHandle" target="_blank" rel="noopener noreferrer">@leek_channel</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <!-- ---------- Hero / Download ---------- -->
+    <section class="intro" id="download">
+      <div class="intro-meta">Windows 10 / 11 x64 · установщик .exe + portable · open-source · OTA с leekbuild.site</div>
+      <h1>Leek Build <span data-bind="version">1.0.5</span></h1>
+      <p class="intro-lead">
+        Обновлённый open-source лаунчер Leek Build Studio и оптимизированное ядро для Windows. В 1.0.5 добавлен новый интерфейс с автоматической адаптацией под железо ПК, 5 палитрами в 1 клик, активными OTA-обновлениями с <code>leekbuild.site</code>, ускоренным стримингом текстур (до 4×) и фиксом фризов на 16 ГБ ОЗУ.
+      </p>
+
+      <div class="action-row">
+        <a class="btn-dl" id="dl-btn" data-bind-href="setupUrl" download>
+          Скачать Leek Build <span data-bind="version">1.0.5</span> (.exe)
+        </a>
+        <a class="btn-secondary" id="zip-btn" data-bind-href="downloadUrl" download>
+          Portable (.zip)
+        </a>
+        <a class="btn-secondary" id="src-btn" data-bind-href="sourceUrl" download>
+          Open Source (src.zip)
+        </a>
+        <a class="btn-secondary" data-bind-href="githubUrl" target="_blank" rel="noopener noreferrer">
+          GitHub
+        </a>
+        <a class="btn-secondary" data-bind-href="telegramUrl" target="_blank" rel="noopener noreferrer">
+          Telegram (<span data-bind="telegramHandle">@leek_channel</span>)
+        </a>
+      </div>
+
+      <div class="file-facts">
+        <span data-bind="setupSize">26.04 МБ (Setup.exe)</span>
+        <span data-bind="archiveSize">25.68 МБ (win64.zip)</span>
+        <span data-bind="sourceSize">22.7 МБ (src.zip)</span>
+        <span>сборка x86-64-v3 (AVX2) + Fat LTO</span>
+        <span>build 0c17fc70063f</span>
+        <span>shader-key 683148c121b73f9a</span>
+      </div>
+
+      <details class="hashes">
+        <summary>Состав архивов и SHA-256 хеши файлов</summary>
+        <div class="hash-table">
+          <div class="hash-line">
+            <span class="fname">LeekBuild-1.0.5-Setup.exe (26.04 МБ)</span>
+            <span class="fsum" id="sum-setup">7C635B902FEAE4BF2EBB4B7D6F75639076B47E64873EA78578EAA998AA0074AD</span>
+            <button type="button" class="copy-mini" data-copy="sum-setup">Копировать</button>
+          </div>
+          <div class="hash-line">
+            <span class="fname">leek-build-1.0.5-win64.zip (25.68 МБ)</span>
+            <span class="fsum" id="sum-win64">035383AD29F235286C747FE389C37BD3C9E5465E041D9BC7A37B4F5A6DA3ECFC</span>
+            <button type="button" class="copy-mini" data-copy="sum-win64">Копировать</button>
+          </div>
+          <div class="hash-line">
+            <span class="fname">leek-build-1.0.5-src.zip (<span data-bind="sourceSizeShort">22.7 МБ</span>)</span>
+            <span class="fsum" id="sum-src">A30A7B7067F619CE7368AF9A25B294A2B3D33348807F5D1134B0E8136E53C3F1</span>
+            <button type="button" class="copy-mini" data-copy="sum-src">Копировать</button>
+          </div>
+          <div class="hash-line">
+            <span class="fname">leek_build.exe (37.95 МБ)</span>
+            <span class="fsum" id="sum-core">D310FFCA062C8D432831D573EBA8D55BEB8995009806F12322833C141BE378E3</span>
+            <button type="button" class="copy-mini" data-copy="sum-core">Копировать</button>
+          </div>
+          <div class="hash-line">
+            <span class="fname">leek_build-launcher.exe (19.00 МБ)</span>
+            <span class="fsum" id="sum-launcher">84720C4DC43F807858B738910E070127C1D543C0D6122E87CDFB26D1FDC5DE8E</span>
+            <button type="button" class="copy-mini" data-copy="sum-launcher">Копировать</button>
+          </div>
+          <div class="hash-line">
+            <span class="fname">shader-replace\</span>
+            <span class="fsum">скомпилированный комплект шейдеров DXC 1.8 (ключ кэша сохранён)</span>
+            <span></span>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- ---------- Changelog ---------- -->
+    <section class="sec" id="changes">
+      <h2 class="sec-title">Что нового в 1.0.5</h2>
+      <p class="sec-note">Новый лаунчер Leek Build Studio, активные OTA-обновления, ускоренный стриминг текстур и фиксы под 16 ГБ ОЗУ + всё из 1.0.1. Кэш шейдеров <code>683148c121b73f9a</code> полностью совместим.</p>
+
+      <div class="chg-list">
+        <div class="chg-row">
+          <span class="tag ui">STUDIO UI</span>
+          <div class="chg-body">
+            <strong>Новый дизайн лаунчера Leek Build Studio + активные OTA-обновления</strong>
+            <p>Полностью обновлённый интерфейс с Hero-шапкой, живой карточкой железа в сайдбаре (автоматически подстраивается под видеокарту, VRAM и CPU), быстрым переключением 5 палитр в 1 клик, эмблемой Leek Build на карточках пресетов, кнопкой <code>@leek_channel</code> и рабочими автообновлениями OTA с <code>leekbuild.site</code>.</p>
+          </div>
+        </div>
+
+        <div class="chg-row">
+          <span class="tag">STREAMING</span>
+          <div class="chg-body">
+            <strong>Адаптивный стриминг мипов (до 4×), GPU-детайл и быстрый DirectStorage</strong>
+            <p>По умолчанию включены <code>LARP_ADAPTIVE_MIP_LIMITS</code> (до 4× скорости апгрейда текстур дорог и зданий при езде) и <code>LARP_STREAM_BURST</code>, пул GPU-детайла расширен с 4 до 6 арен, порог параллельной подготовки мипов снижен с 64 до 16, а кэш <code>dstorage</code> запускается при от 4–6 ГиБ свободного места на диске с 3 основными воркерами на 6-ядерных CPU.</p>
+          </div>
+        </div>
+
+        <div class="chg-row">
+          <span class="tag ram">RAM 16 ГБ</span>
+          <div class="chg-body">
+            <strong>Фикс ложного LOW_RAM и убраны 0.6–0.85 с фризы drivercache на 16 ГБ ПК</strong>
+            <p>На системах с 16 ГБ ОЗУ стриминг мипов и 192-МБ кэш декодированных zlib-текстур больше не сбрасываются при свободном commit ≥ 2 ГиБ и запасе VRAM, а порог <code>drivercache retrim</code> снижен с 2 ГиБ до 512 МиБ — это убрало регулярные подвисания по 600–850 мс во время езды.</p>
+          </div>
+        </div>
+
+        <div class="chg-row">
+          <span class="tag">STABILITY</span>
+          <div class="chg-body">
+            <strong>Фикс краша SetPipelineState на NVIDIA и проверка Mesh Shaders</strong>
+            <p>Устранена гонка первого бинда сырых PSO (<code>nvwgf2umx.dll</code>, <code>0xC0000005</code>), кэшированы <code>BindNeeds</code> и lock-free <code>CardBefore</code>. Лаунчер теперь проверяет аппаратную поддержку DirectX 12 Mesh Shaders и заранее предупреждает владельцев старых GPU.</p>
+          </div>
+        </div>
+        <div class="chg-row">
+          <span class="tag">VRAM 1.0.1</span>
+          <div class="chg-body">
+            <strong>Экономия видеопамяти на 8 / 10 / 12 / 16+ ГБ картах</strong>
+            <p>Кучи <code>Kind::Card</code> сжаты до 16 МиБ, лимит копий — до 768 МиБ, а mapped-окна — с 4096 до 256 МиБ на картах до 10 ГБ. Добавлены ленивые <code>depth-UAV</code> twins (0 Б до первого UAV), точный учёт 2-МиБ хвостов драйвера NVIDIA (<code>cardpages</code>, без скрытого вытеснения в ОЗУ), резерв 4K UI plane только при включённых Frame Warp / FG, освобождение списков команд при остановке DLSS-G и компактная очистка sparse-текстур.</p>
+          </div>
+        </div>
+
+        <div class="chg-row">
+          <span class="tag ram">RAM 1.0.1</span>
+          <div class="chg-body">
+            <strong>Фикс mimalloc и возврат ОЗУ в систему (вживую −1.15 ГБ RAM / −3.73 ГБ commit)</strong>
+            <p>Перенесён патч корректного завершения потоков в <code>mimalloc</code>, исправлен слив старых <code>LiveSlab</code> на холостых проходах, крупные <code>upload_blocks</code> возвращают память при сдаче списка, убраны дубли общих upload-буферов и ложные отказы pager на смешанных картах. На RTX 3060 + 16 ГБ ОЗУ реальный расход снизился с 9 516 до 8 365 МБ RAM (commit: с 23 205 до 19 477 МБ, 0 вытеснений VRAM).</p>
+          </div>
+        </div>
+
+        <div class="chg-row">
+          <span class="tag ram">RAM 16 ГБ</span>
+          <div class="chg-body">
+            <strong>Адаптивная работа с оперативной памятью под 16 ГБ (из 1.0.0)</strong>
+            <p>Включён автоматический host-RAM floor (768 МиБ), адаптивное сжатие пула pager при нехватке ОЗУ/commit, сброс кэшированного DXIL под давлением памяти, доочистка NVIDIA DXCache и перевод кэша аудиокуч на <code>Weak</code>.</p>
+          </div>
+        </div>
+
+        <div class="chg-row">
+          <span class="tag">NVIDIA GPU</span>
+          <div class="chg-body">
+            <strong>2D-детайл BC-текстур [8×8×1], мипы и paging fences</strong>
+            <p>Compute-шейдер детайла переведён с 1D <code>[64,1,1]</code> на 2D <code>[8,8,1]</code> под 32-поточные варпы NVIDIA и 128-байтные секторы L2 (проверено побайтовым тестом на RTX 3060). Добавлено переиспользование paging fences, батчинг <code>GetCopyableFootprints</code> для мипов и пробуждение потоков загрузки при возврате памяти.</p>
+          </div>
+        </div>
+
+        <div class="chg-row">
+          <span class="tag">CPU / FPS</span>
+          <div class="chg-body">
+            <strong>Батчинг снапшотов, меньше блокировок и сборка x86-64-v3</strong>
+            <p>Добавлены <code>SNAPSHOT_SCATTER</code> и <code>SNAPSHOT_WIPE</code> (один compute-диспатч вместо сотен мелких копий), кэширование <code>card_constants</code> и <code>PromotedStageCache</code>, <code>CopyDescriptors</code> без лишних аллокаций, 64-полосный <code>audio::Block</code> и сборка ядра под AVX2/FMA/BMI2.</p>
+          </div>
+        </div>
+
+        <div class="chg-row">
+          <span class="tag">DLSS / FIX</span>
+          <div class="chg-body">
+            <strong>Сырые отражения RR (F12) и фикс вылетов Frame Gen</strong>
+            <p>Перенесён <code>LARP_RR_RAW</code> с живым переключением в игре по <code>F12</code> или в меню <code>F10</code>. По умолчанию выключен <code>useMfgUnlocker</code> — на RTX 3060 он провоцировал краш <code>0xC0000005</code> в драйвере NVIDIA.</p>
+          </div>
+        </div>
+
+        <div class="chg-row">
+          <span class="tag ui">UI / OTA</span>
+          <div class="chg-body">
+            <strong>Левый сайдбар, оверлеи F9 / F10 и свои OTA-обновления</strong>
+            <p>Свой макет лаунчера с вертикальным меню, встроенной Palette Studio и обновлённым стилем оверлеев F9/F10 с эмблемой Leek Build. Вырезаны все сторонние серверы и телеметрия; обновления проверяются только через <code>https://leekbuild.site/updates/latest.json</code> со строгой сверкой SHA-256, а без интернета лаунчер работает тихо и без ошибок.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ---------- Install + Specs ---------- -->
+    <section class="sec" id="install">
+      <div class="two-col">
+        <div>
+          <h2 class="sec-title">Установка и запуск</h2>
+          <p class="sec-note">Ничего устанавливать в Windows не нужно — сборка портативная.</p>
+
+          <ol class="install-steps">
+            <li>
+              <div>
+                <strong>Распакуй архив в отдельную папку на SSD</strong>
+                <p>Например в <code>D:\LeekBuild</code>. Папка <code>shader-replace</code> и рантаймы (<code>D3D12</code>, <code>dlss</code>, <code>SDL3.dll</code>) должны лежать рядом с <code>leek_build.exe</code>.</p>
+              </div>
+            </li>
+            <li>
+              <div>
+                <strong>Укажи папку с файлами игры</strong>
+                <p>Запусти <code>leek_build-launcher.exe</code>, зайди в <strong>Настройки → Папки</strong> и выбери папку, где лежит <code>game_scarlett_master.exe</code>.</p>
+              </div>
+            </li>
+            <li>
+              <div>
+                <strong>Настрой профиль под свой объём ОЗУ</strong>
+                <p>Если у тебя <strong>16 ГБ ОЗУ</strong>, лучше ставить профиль <strong>Series S</strong> или <strong>Balanced</strong> + <strong>DLSS Quality / INT8</strong>, а файл подкачки Windows оставить «По выбору системы» на SSD (с запасом ~20 ГБ).</p>
+              </div>
+            </li>
+            <li>
+              <div>
+                <strong>Сохранения</strong>
+                <p>Свои сохранения можно перенести прямо во вкладке <strong>Сохранения</strong> в левом меню — перед заменой лаунчер сам сделает резервную копию.</p>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <div>
+          <div class="side-box">
+            <h3>Клавиши в игре</h3>
+            <div class="kv">
+              <div class="kv-row"><span><kbd>F9</kbd></span><b>Оверлей FPS / VRAM</b></div>
+              <div class="kv-row"><span><kbd>F10</kbd></span><b>Меню настроек на лету</b></div>
+              <div class="kv-row"><span><kbd>F12</kbd></span><b>Вкл/выкл RR_RAW</b></div>
+            </div>
+          </div>
+
+          <div class="side-box">
+            <h3>Что нужно на ПК</h3>
+            <div class="kv">
+              <div class="kv-row"><span>Система</span><b>Windows 10 / 11 x64</b></div>
+              <div class="kv-row"><span>Процессор</span><b>AVX2 (x86-64-v3), 6+ ядер</b></div>
+              <div class="kv-row"><span>Память</span><b>от 16 ГБ RAM + SSD</b></div>
+              <div class="kv-row"><span>Видеокарта</span><b>DX12 с DXR 1.1</b></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ---------- Telegram ---------- -->
+    <section class="sec" id="telegram">
+      <div class="tg-box">
+        <div>
+          <h3>Канал с обновлениями и зеркалами</h3>
+          <p>Свежие версии Leek Build, пресеты графики под RTX 3060 / 16 ГБ ОЗУ и фидбек по багам публикуются в Telegram.</p>
+        </div>
+        <a class="btn-secondary" data-bind-href="telegramUrl" target="_blank" rel="noopener noreferrer">
+          Открыть <span data-bind="telegramHandle">@leek_channel</span> →
+        </a>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-row">
+      <div><span data-bind="domain">leekbuild.site</span> · Leek Build <span data-bind="version">1.0.5</span></div>
+      <div>
+        <a data-bind-href="githubUrl" target="_blank" rel="noopener noreferrer">GitHub</a> ·
+        <a data-bind-href="telegramUrl" target="_blank" rel="noopener noreferrer" data-bind="telegramHandle">@leek_channel</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    // Настройки сайта — меняй ссылки и домен здесь:
+    const SITE_CONFIG = {
+      domain: 'leekbuild.site',
+      version: '1.0.5',
+      setupSize: '26.04 МБ (Setup.exe)',
+      archiveSize: '25.68 МБ (win64.zip)',
+      sourceSize: '22.9 МБ (src.zip)',
+      sourceSizeShort: '22.9 МБ',
+      setupUrl: '/releases/LeekBuild-1.0.5-Setup.exe',
+      downloadUrl: '/releases/leek-build-1.0.5-win64.zip',
+      sourceUrl: '/releases/leek-build-1.0.5-src.zip',
+      githubUrl: 'https://github.com/Leekk11/LeekBuild',
+      telegramUrl: 'https://t.me/leek_channel',
+      telegramHandle: '@leek_channel',
+    };
+
+    document.querySelectorAll('[data-bind="domain"]').forEach(el => { el.textContent = SITE_CONFIG.domain; });
+    document.querySelectorAll('[data-bind="version"]').forEach(el => { el.textContent = SITE_CONFIG.version; });
+    document.querySelectorAll('[data-bind="versionBadge"]').forEach(el => { el.textContent = SITE_CONFIG.version; });
+    document.querySelectorAll('[data-bind="setupSize"]').forEach(el => { el.textContent = SITE_CONFIG.setupSize; });
+    document.querySelectorAll('[data-bind="archiveSize"]').forEach(el => { el.textContent = SITE_CONFIG.archiveSize; });
+    document.querySelectorAll('[data-bind="sourceSize"]').forEach(el => { el.textContent = SITE_CONFIG.sourceSize; });
+    document.querySelectorAll('[data-bind="sourceSizeShort"]').forEach(el => { el.textContent = SITE_CONFIG.sourceSizeShort; });
+    document.querySelectorAll('[data-bind="telegramHandle"]').forEach(el => { el.textContent = SITE_CONFIG.telegramHandle; });
+    document.querySelectorAll('[data-bind-href="setupUrl"]').forEach(el => { el.setAttribute('href', SITE_CONFIG.setupUrl); });
+    document.querySelectorAll('[data-bind-href="telegramUrl"]').forEach(el => { el.setAttribute('href', SITE_CONFIG.telegramUrl); });
+    document.querySelectorAll('[data-bind-href="githubUrl"]').forEach(el => { el.setAttribute('href', SITE_CONFIG.githubUrl); });
+    document.querySelectorAll('[data-bind-href="downloadUrl"]').forEach(el => { el.setAttribute('href', SITE_CONFIG.downloadUrl); });
+    document.querySelectorAll('[data-bind-href="sourceUrl"]').forEach(el => { el.setAttribute('href', SITE_CONFIG.sourceUrl); });
+
+    const toast = document.getElementById('toast');
+    let timer;
+    function notify(text) {
+      toast.textContent = text;
+      toast.classList.add('show');
+      clearTimeout(timer);
+      timer = setTimeout(() => toast.classList.remove('show'), 2200);
+    }
+
+    document.getElementById('dl-btn').addEventListener('click', (e) => {
+      if (SITE_CONFIG.downloadUrl === '#download-link-here') {
+        e.preventDefault();
+        notify('Впиши прямую ссылку на архив в SITE_CONFIG.downloadUrl');
+      }
+    });
+
+    document.querySelectorAll('[data-copy]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const el = document.getElementById(btn.dataset.copy);
+        if (!el) return;
+        try {
+          await navigator.clipboard.writeText(el.textContent.trim());
+          notify('SHA-256 скопирован');
+        } catch {
+          notify('Выдели хеш и скопируй вручную');
+        }
+      });
+    });
+  </script>
+</body>
+</html>

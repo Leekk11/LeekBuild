@@ -1,0 +1,22 @@
+[package]
+name = "leek_build_setup"
+version = "1.0.5"
+edition = "2024"
+
+[workspace]
+
+[[bin]]
+name = "LeekBuild-Setup"
+path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
