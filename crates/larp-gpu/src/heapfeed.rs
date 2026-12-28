@@ -1543,7 +1543,15 @@ fn build_skip_ranges<'a>(
     if out.is_empty() {
         return cards_own;
     }
-    out.extend_from_slice(cards_own);
+    // Only gaps inside the small-write window can be bridged. The card
+    // ranges are already canonical (sorted and disjoint). Avoid copying
+    // and sorting the entire ownership table for a local heap update.
+    let low = heap_start.saturating_add(lo as usize);
+    let high = heap_start.saturating_add(hi as usize);
+    if let Some(tail) = intersecting_tail(low, high, cards_own) {
+        let count = tail.partition_point(|&(a, _)| a < high);
+        out.extend_from_slice(&tail[..count]);
+    }
     out.sort_unstable();
     let mut write = 0usize;
     for read in 1..out.len() {
@@ -4384,6 +4392,26 @@ mod coalesce_tests {
             build_skip_ranges(&cards, 100, &far, &extra, (8, 36), 4, &mut out),
             [(110, 112), (118, 120), (130, 140)],
         );
+    }
+
+    #[test]
+    fn skip_ranges_bound_card_work_without_losing_crossing_ranges() {
+        let cards: Vec<_> = (0..4096).map(|i| (16 * i, 16 * i + 8)).collect();
+        let base = 2048 * 16;
+        let local = [queued_range(10, 2, 1)];
+        let mut out = Vec::new();
+        // Both outer card intervals cross a window edge.
+        let skip = build_skip_ranges(&cards, base, &local, &[], (6, 34), 2, &mut out);
+        assert_eq!(skip, [(base, base + 8), (base + 10, base + 12), (base + 16, base + 24), (base + 32, base + 40)]);
+        for a in 6..34 {
+            for b in a + 1..=34 {
+                let expected = (a < 12 && b > 10) || intersects_sorted(base + a, base + b, &cards);
+                assert_eq!(intersects_sorted(base + a, base + b, skip), expected);
+            }
+        }
+        let edge = [queued_range(1, 2, 1)];
+        assert_eq!(build_skip_ranges(&cards, base + 8, &edge, &[], (1, 7), 1, &mut out),
+            [(base + 9, base + 11)]);
     }
 
     #[test]

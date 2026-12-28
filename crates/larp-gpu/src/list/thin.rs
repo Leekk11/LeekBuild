@@ -608,12 +608,7 @@ impl Front {
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
-            let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
-            unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
+            append_blob(&mut self.words, blob);
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
@@ -4692,6 +4687,29 @@ fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
     }
     // SAFETY: the title passes `count` items.
     unsafe { std::slice::from_raw_parts(items.cast(), count * size_of::<T>()) }
+}
+
+/// Each blob starts on a word boundary. Copy the payload once, zeroing
+/// only the last word when the payload leaves trailing padding.
+#[inline]
+fn append_blob(words: &mut Vec<u64>, blob: &[u8]) {
+    let n = blob.len().div_ceil(8);
+    if n == 0 {
+        return;
+    }
+    words.reserve(n);
+    let from = words.len();
+    // SAFETY: the reserved n words are disjoint from the borrowed input.
+    // Complete words are initialized by the copy, the partial one (if
+    // present) is initialized in full before publishing the new length.
+    unsafe {
+        let dst = words.as_mut_ptr().add(from);
+        if !blob.len().is_multiple_of(8) {
+            dst.add(n - 1).write(0);
+        }
+        std::ptr::copy_nonoverlapping(blob.as_ptr(), dst.cast(), blob.len());
+        words.set_len(from + n);
+    }
 }
 
 /// Where the things are in a stream (null for none).
@@ -9154,6 +9172,24 @@ mod elision_tests {
                     assert!(rec.run(true).is_none() && rec.done());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn thin_blob_append_matches_padded_stream_with_dirty_spare_capacity() {
+        let bytes: Vec<u8> = (0..4098).map(|i| (i * 13 + 7) as u8).collect();
+        let mut words = vec![u64::MAX; 256];
+        words.truncate(1);
+        let mut expected = vec![u64::MAX];
+        for len in (0..=65).chain([127, 128, 4097, 0, 3]) {
+            let blob = &bytes[1..1 + len];
+            append_blob(&mut words, blob);
+            expected.extend(blob.chunks(8).map(|chunk| {
+                let mut padded = [0; 8];
+                padded[..chunk.len()].copy_from_slice(chunk);
+                u64::from_ne_bytes(padded)
+            }));
+            assert_eq!(words, expected, "len={len}");
         }
     }
 

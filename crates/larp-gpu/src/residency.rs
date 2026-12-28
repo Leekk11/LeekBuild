@@ -17,13 +17,18 @@ struct PagingFence {
     value: u64,
 }
 
+// Keep the graphics, compute and copy queues inline, with room to spill
+// if a caller introduces additional queues.
+type Waited = smallvec::SmallVec<[usize; 3]>;
+type Retired = smallvec::SmallVec<[ID3D12Resource; 4]>;
+
 /// Keep the resource alive until its fence signals. Record a wait only
 /// once per queue, even across concurrent command list submissions.
 struct Pending {
     resource: ID3D12Resource,
     fence: ID3D12Fence,
     value: u64,
-    waited: Vec<usize>,
+    waited: Waited,
     /// When it was enqueued.
     at: std::time::Instant,
 }
@@ -165,7 +170,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         resource: resource.clone(),
         fence: f.fence,
         value,
-        waited: Vec::new(),
+        waited: Waited::new(),
         at: std::time::Instant::now(),
     });
     PENDING.store(p.pending.len() as u64, Ordering::Release);
@@ -214,24 +219,66 @@ pub(crate) fn log_pending(why: &str, each: bool) {
     }
 }
 
-/// Takes the entries whose fence came out of the table, their fences back
-/// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
+#[derive(Clone, Copy)]
+enum Probe {
+    Gate,
+    View(usize),
+    OnlyView(usize),
+}
+
+// Each newly committed texture is enqueued once before publication. Its
+// strong reference in Pending prevents address reuse until retirement.
+#[inline]
+fn collect_completed<T>(
+    pending: &mut Vec<T>, probe: Probe, key: impl Fn(&T) -> usize, mut done: impl FnMut(&T) -> bool, mut retire: impl FnMut(T),
+) -> Option<usize> {
+    if let Probe::OnlyView(target) = probe {
+        // Check the address first so unrelated slots make no driver calls.
+        // gate() still prunes the entire queue before each batch and
+        // take_fence() still reuses completions between submissions.
+        let i = pending.iter().position(|e| key(e) == target)?;
+        if !done(&pending[i]) {
+            return Some(i);
+        }
+        retire(pending.swap_remove(i));
+        return None;
+    }
+
+    // Keep the original poll and retirement order. A surviving match
+    // stays in the visited prefix, outside all subsequent swap_removes.
+    let mut waiting = None;
     let mut i = 0;
-    while i < p.pending.len() {
-        // SAFETY: a plain query (`u64::MAX` once the device is removed).
-        if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
-            let done = p.pending.swap_remove(i);
-            retired.push(done.resource);
-            p.free.push(PagingFence {
-                fence: done.fence,
-                value: done.value,
-            });
+    while i < pending.len() {
+        if done(&pending[i]) {
+            retire(pending.swap_remove(i));
         } else {
+            if let Probe::View(target) = probe && key(&pending[i]) == target {
+                waiting = Some(i);
+            }
             i += 1;
         }
     }
-    PENDING.store(p.pending.len() as u64, Ordering::Release);
+    waiting
+}
+
+/// Recycle completed fences and locate the view's wait in the same pass.
+#[inline]
+fn prune(p: &mut Paging, retired: &mut Retired, probe: Probe) -> Option<usize> {
+    let Paging { pending, free, .. } = p;
+    let before = pending.len();
+    let waiting = collect_completed(
+        pending, probe, |e| e.resource.as_raw() as usize,
+        // SAFETY: a plain query (`u64::MAX` once the device is removed).
+        |e| unsafe { e.fence.GetCompletedValue() >= e.value },
+        |e| {
+            retired.push(e.resource);
+            free.push(PagingFence { fence: e.fence, value: e.value });
+        },
+    );
+    if before != pending.len() {
+        PENDING.store(pending.len() as u64, Ordering::Release);
+    }
+    waiting
 }
 
 /// Submit a host command list batch behind pending texture paging work.
@@ -248,7 +295,7 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
 // A failed queue wait must remain retryable and keep the fence alive until
 // the CPU fallback runs outside the paging lock.
 fn wait_once<F: Clone, E>(
-    waited: &mut Vec<usize>, key: usize, fence: &F, value: u64,
+    waited: &mut Waited, key: usize, fence: &F, value: u64,
     fallback: &mut Vec<(F, u64)>, submit: impl FnOnce() -> Result<(), E>,
 ) -> Result<bool, E> {
     if waited.contains(&key) {
@@ -268,10 +315,10 @@ fn gate(queue: &ID3D12CommandQueue) {
     }
     let started = std::time::Instant::now();
     TIMING[T_GATE_BUSY].fetch_add(1, Ordering::Relaxed);
-    let mut retired = Vec::new(); // Release COM references outside the paging lock.
+    let mut retired = Retired::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
-    prune(&mut p, &mut retired);
+    let _ = prune(&mut p, &mut retired, Probe::Gate);
     let mut fallback = Vec::new();
     for e in &mut p.pending {
         let submit = || {
@@ -298,22 +345,53 @@ fn gate(queue: &ID3D12CommandQueue) {
     record_elapsed(&TIMING, T_GATE_US, started.elapsed(), crate::host::note_hitch_us);
 }
 
+thread_local! {
+    static IDLE_VIEWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_view_scope(behind: bool, (started, finished): (u64, u64), make: impl FnOnce()) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IDLE_VIEWS.set(self.0);
+        }
+    }
+    let _restore = Restore(IDLE_VIEWS.replace(!behind && started == finished));
+    make();
+}
+
+/// Called only under the submission lock, before STARTED advances. If all
+/// earlier title lists finished, no list can read these slots until the next
+/// submit goes through gate(). Keep pending resources and GPU waits intact,
+/// including the CPU fallback on a failed queue wait. Other writers can
+/// still run concurrently and must make their own residency checks.
+pub(crate) fn make_waiting(behind: bool) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| crate::draw::opt_flag("LARP_RESIDENCY_IDLE_GPU_WAIT")) {
+        with_view_scope(behind, crate::host::submissions(), crate::descriptor::make_waiting);
+    } else {
+        crate::descriptor::make_waiting();
+    }
+}
+
 /// Before a view of `resource` is written where a list already sent may
 /// read it: waits (on this thread) until the resource is resident, if its
 /// residency is still pending.
 pub(crate) fn settle(resource: &ID3D12Resource) {
-    if PENDING.load(Ordering::Acquire) == 0 {
+    if PENDING.load(Ordering::Acquire) == 0 || IDLE_VIEWS.get() {
         return;
     }
-    let mut retired = Vec::new();
+    static TARGETED: OnceLock<bool> = OnceLock::new();
+    let targeted = *TARGETED.get_or_init(|| crate::draw::opt_flag("LARP_RESIDENCY_TARGETED_SETTLE"));
+    let mut retired = Retired::new();
     let key = resource.as_raw() as usize;
+    let probe = if targeted { Probe::OnlyView(key) } else { Probe::View(key) };
     let wait = {
         let mut p = paging();
-        prune(&mut p, &mut retired);
-        p.pending
-            .iter()
-            .find(|e| e.resource.as_raw() as usize == key)
-            .map(|e| (e.fence.clone(), e.value))
+        prune(&mut p, &mut retired, probe).map(|i| {
+            let e = &p.pending[i];
+            (e.fence.clone(), e.value)
+        })
     };
     if let Some((fence, value)) = wait {
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
@@ -427,6 +505,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_idle_submission_views_can_use_the_gpu_wait() {
+        assert!(!IDLE_VIEWS.get());
+        with_view_scope(false, (5, 5), || {
+            assert!(IDLE_VIEWS.get());
+            with_view_scope(true, (5, 5), || assert!(!IDLE_VIEWS.get()));
+            with_view_scope(false, (6, 5), || assert!(!IDLE_VIEWS.get()));
+            assert!(IDLE_VIEWS.get());
+            assert!(!std::thread::spawn(|| IDLE_VIEWS.get()).join().unwrap());
+        });
+        assert!(!IDLE_VIEWS.get());
+        let result = std::panic::catch_unwind(|| with_view_scope(false, (0, 0), || {
+            assert!(IDLE_VIEWS.get());
+            panic!("aborted view creation");
+        }));
+        assert!(result.is_err());
+        assert!(!IDLE_VIEWS.get());
+    }
+
+    #[test]
+    fn targeted_settle_queries_only_the_requested_texture() {
+        let mut pending: Vec<_> = (0..256).collect();
+        let mut queries = Vec::new();
+        let mut retired = Vec::new();
+        let mut probe = |key| collect_completed(
+            &mut pending, Probe::OnlyView(key), |&k| k,
+            |&k| { queries.push(k); k % 2 == 0 },
+            |k| retired.push(k),
+        );
+        assert_eq!(probe(256), None);
+        assert_eq!(probe(255), Some(255));
+        assert_eq!(probe(22), None);
+        assert_eq!(probe(255), Some(22));
+        assert_eq!(queries, [255, 22, 255]);
+        assert_eq!(retired, [22]);
+        let wait = collect_completed(&mut pending, Probe::Gate, |_| unreachable!(), |&k| k % 2 == 0, |k| retired.push(k));
+        assert_eq!(wait, None);
+        assert_eq!(retired.len(), 128);
+        assert!(pending.iter().all(|k| k % 2 != 0));
+    }
+
+    #[test]
+    fn full_probe_matches_prune_then_find_for_every_completion_order() {
+        for mask in 0u32..256 {
+            let done = |&key: &usize| mask & (1u32 << key) != 0;
+            let mut reference: Vec<_> = (0..8).collect();
+            let mut removed = Vec::new();
+            let mut i = 0;
+            while i < reference.len() {
+                if done(&reference[i]) {
+                    removed.push(reference.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            for key in 0..=8 {
+                let mut pending: Vec<_> = (0..8).collect();
+                let mut retired = Vec::new();
+                let wait = collect_completed(&mut pending, Probe::View(key), |&k| k, done, |k| retired.push(k));
+                assert_eq!(wait, reference.iter().position(|&k| k == key));
+                assert_eq!(pending, reference);
+                assert_eq!(retired, removed);
+            }
+        }
+    }
+
+    #[test]
     fn paging_burst_reuses_only_completed_fences_between_prunes() {
         let mut probe = 0;
         let mut pending = vec![(4, 3), (5, u64::MAX), (9, 9)];
@@ -447,15 +591,27 @@ mod tests {
 
     #[test]
     fn failed_queue_wait_keeps_fallback_and_only_deduplicates_success() {
-        let mut waited = Vec::new();
+        let mut waited = Waited::new();
         let mut fallback = Vec::new();
         let mut submit = |key, result| wait_once(&mut waited, key, &42, 7, &mut fallback, || result);
         assert_eq!(submit(1, Err(-1)), Err(-1));
         assert_eq!(submit(1, Ok(())), Ok(true));
         assert_eq!(submit(1, Err(-2)), Ok(false));
         assert_eq!(submit(2, Ok(())), Ok(true));
-        assert_eq!(waited, [1, 2]);
+        assert_eq!(waited.as_slice(), [1, 2]);
         assert_eq!(fallback, [(42, 7)]);
+    }
+
+    #[test]
+    fn normal_queues_fit_inline_and_extra_queues_are_still_waited() {
+        let mut waited = Waited::new();
+        let mut fallback = Vec::new();
+        for key in 0..4 {
+            assert_eq!(wait_once(&mut waited, key, &42, 7, &mut fallback, || Ok::<_, ()>(())), Ok(true));
+            assert_eq!(waited.spilled(), key >= 3);
+            assert_eq!(wait_once(&mut waited, key, &42, 7, &mut fallback, || Err(())), Ok(false));
+        }
+        assert!(fallback.is_empty());
     }
 
     #[test]

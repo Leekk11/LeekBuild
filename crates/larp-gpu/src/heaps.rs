@@ -529,8 +529,13 @@ pub(crate) fn second() {
 }
 
 // Charge the entire batch, including the one in the driver, until destruction
-// finishes. A queue slot alone can hold several 128 MiB heaps.
+// finishes. A queue slot alone can hold several 128 MiB heaps. Under moderate
+// system RAM pressure (`0 < upload_limit < UPLOAD_LIMIT`, 1-2 GiB headroom on
+// 16 GiB PCs), cap deferred release to one heap (`HEAP` = 128 MiB) instead of
+// dropping synchronously on the Present/translator thread; only critical
+// pressure (`upload_limit == 0` or VRAM at target) bypasses the reaper.
 const MAX_DEFERRED_BYTES: u64 = 256 << 20;
+const MODERATE_RAM_DEFERRED_BYTES: u64 = HEAP;
 
 struct DeferredBytes<'a> {
     pending: &'a AtomicU64,
@@ -543,11 +548,12 @@ fn reserve_release(
     upload_limit: usize,
     card: Option<crate::cardmem::Figures>,
 ) -> Option<DeferredBytes<'_>> {
-    if upload_limit < UPLOAD_LIMIT || card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+    if upload_limit == 0 || card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
         return None;
     }
+    let cap = if upload_limit < UPLOAD_LIMIT { MODERATE_RAM_DEFERRED_BYTES } else { MAX_DEFERRED_BYTES };
     pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-        used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES)
+        used.checked_add(bytes).filter(|&total| total <= cap)
     }).ok()?;
     Some(DeferredBytes { pending, bytes })
 }
@@ -808,11 +814,15 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
-fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
+fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool, low_ram: bool) -> Option<u64> {
     if f.over_budget() {
         Some(OVER_BUDGET_IDLE_MS)
     } else if tight && f.budget != 0 && f.used >= f.target() {
         Some(SPARE_IDLE_MS)
+    } else if low_ram {
+        // WDDM DEFAULT heaps also back Windows virtual commit; reclaim cold
+        // empty card spares off-thread on 16 GiB PCs under commit pressure.
+        Some(UPLOAD_IDLE_MS)
     } else {
         None
     }
@@ -828,12 +838,12 @@ fn trim_idle_pc_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now
     trim_card_spare(growth, empty, empty_since, now, idle_ms)
 }
 
-/// Releases cold, fully empty DEFAULT heaps under local memory pressure.
+/// Releases cold, fully empty DEFAULT heaps under local or system memory pressure.
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
-    let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
+    let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget(), low_ram()) else { return };
     let now = crate::host::now_ms();
     // Start the worker outside the pool lock. Only a nonblocking offer
     // happens under it, so a refused spare never disappears from the pool.
@@ -958,9 +968,13 @@ mod tests {
         for used in [f.target(), f.budget, f.budget + 1] {
             assert!(reserve(UPLOAD_LIMIT, used).is_none());
         }
-        for limit in [0, 1] {
-            assert!(reserve(limit, 0).is_none());
-        }
+        // Critical RAM pressure (`limit == 0`) still releases synchronously.
+        assert!(reserve(0, 0).is_none());
+        // Moderate RAM pressure (`limit == 1`) allows one in-flight heap (`HEAP`)
+        // on the background reaper so Present/translator threads never stall.
+        let one = reserve(1, 0).expect("one heap allowed under moderate RAM pressure");
+        assert!(reserve(1, 0).is_none());
+        drop(one);
         assert_eq!(pending.load(Ordering::Relaxed), 0);
     }
 
@@ -1078,12 +1092,16 @@ mod tests {
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
             let normal = tight.then_some(SPARE_IDLE_MS);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
+            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight, false), None);
+            assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight, false), normal);
+            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight, false), normal);
+            assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight, false), Some(OVER_BUDGET_IDLE_MS));
+            // Under low system RAM/commit, cold card spares are also trimmed after UPLOAD_IDLE_MS.
+            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight, true), Some(UPLOAD_IDLE_MS));
+            assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight, true), Some(OVER_BUDGET_IDLE_MS));
         }
-        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);
+        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true, false), None);
+        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, false, true), Some(UPLOAD_IDLE_MS));
     }
 
     #[test]

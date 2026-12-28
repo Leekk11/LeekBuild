@@ -3338,7 +3338,7 @@ fn sparse_heaps() -> Option<SparseHeaps> {
         CompactionMode::Always => true,
     };
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
-    let card_over = compaction_pressure(figures, always)?;
+    let card_over = compaction_pressure_with(figures, always, crate::heaps::low_ram())?;
     let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
     if ids.is_empty() || free == 0 {
         return None;
@@ -3360,13 +3360,27 @@ fn sparse_heaps() -> Option<SparseHeaps> {
 }
 
 /// Arkenoz's VODKA #1008 moves the scan earlier. Only crossing the actual
-/// target relaxes the allocator's fragmentation requirement.
-fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: bool) -> Option<bool> {
+/// target relaxes the allocator's fragmentation requirement. Under low system
+/// RAM/commit (`low_ram`), allow calm background compaction on healthy VRAM
+/// cards so fragmented texture heaps (>= 25% free & >= 3 blocks) release WDDM
+/// commit back to Windows.
+fn compaction_pressure_with(
+    figures: Option<(crate::cardmem::Figures, u64)>,
+    always: bool,
+    low_ram: bool,
+) -> Option<bool> {
     match figures {
-        Some((f, threshold)) if f.budget != 0 && (always || f.used > threshold) => Some(f.used > f.target()),
+        Some((f, threshold)) if f.budget != 0 && (always || low_ram || f.used > threshold) => {
+            Some(f.used > f.target())
+        }
         _ if always => Some(false),
         _ => None,
     }
+}
+
+#[cfg(test)]
+fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: bool) -> Option<bool> {
+    compaction_pressure_with(figures, always, false)
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
@@ -5609,6 +5623,11 @@ mod kept_limit_tests {
         assert_eq!(compaction_pressure(Some((f, threshold)), true), Some(false));
         let busy = Figures { used: 13 << 30, ..f };
         assert_eq!(compaction_pressure(Some((busy, threshold)), false), Some(false));
+        // Low system RAM/commit wakes calm compaction (`Some(false)`) even when VRAM is healthy,
+        // while keeping `None` when DXGI figures are missing/zero.
+        assert_eq!(super::compaction_pressure_with(Some((f, threshold)), false, true), Some(false));
+        assert_eq!(super::compaction_pressure_with(None, false, true), None);
+        assert_eq!(super::compaction_pressure_with(Some((invalid, 0)), false, true), None);
     }
 
     #[test]

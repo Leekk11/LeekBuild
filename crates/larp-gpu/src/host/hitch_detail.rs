@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct Totals {
     phases: [AtomicU64; 5],
+    work_ns: [AtomicU64; 9],
     synchronous_us: AtomicU64,
     relay_us: [AtomicU64; 11],
 }
 
 pub(super) struct Sample {
     pub phases: [f64; 5],
+    pub work_ms: [f64; 9],
     pub synchronous_ms: f64,
     pub relay_ms: f64,
     pub largest_reason: &'static str,
@@ -29,7 +31,35 @@ pub(super) fn enabled() -> Option<&'static Totals> {
     }).as_ref()
 }
 
+/// Subsets of the existing totals, accumulated once per submission or
+/// drain. Never read a clock for these counters unless detail is enabled.
+#[derive(Clone, Copy)]
+pub(super) enum Work {
+    Plan,
+    Views,
+    Watch,
+    Lists,
+    Snapshots,
+    Textures,
+    Heap,
+    Card,
+    Close,
+}
+
+#[inline]
+pub(super) fn timed<T>(detail: Option<&Totals>, part: Work, f: impl FnOnce() -> T) -> T {
+    let Some(t) = detail else { return f() };
+    let start = Instant::now();
+    let result = f();
+    t.work(part, start.elapsed());
+    result
+}
+
 impl Totals {
+    pub(super) fn work(&self, part: Work, elapsed: Duration) {
+        self.work_ns[part as usize].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    }
+
     pub(super) fn locked(&self, elapsed: Duration) {
         self.add(0, elapsed);
     }
@@ -74,6 +104,7 @@ impl Totals {
         let (why, &largest) = waits.iter().enumerate().max_by_key(|(_, us)| **us).unwrap();
         let reason = if largest == 0 { "none" } else { super::relay_reason(why) };
         Sample {
+            work_ms: self.work_ns.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
             phases: self.phases.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
             synchronous_ms: self.synchronous_us.swap(0, Ordering::Relaxed) as f64 / 1e3,
             relay_ms: waits.iter().map(|&v| v as f64).sum::<f64>() / 1e3,
@@ -86,6 +117,20 @@ impl Totals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_work_is_separate_and_accumulates_both_heap_drains() {
+        let totals = Totals::default();
+        assert_eq!(timed(None, Work::Views, || 23), 23);
+        totals.work(Work::Views, Duration::from_micros(500));
+        totals.work(Work::Heap, Duration::from_micros(750));
+        totals.work(Work::Heap, Duration::from_micros(250));
+        totals.work(Work::Close, Duration::from_millis(2));
+        let sample = totals.take();
+        assert_eq!(sample.phases, [0.; 5]);
+        assert_eq!(sample.work_ms, [0., 0.5, 0., 0., 0., 0., 1., 0., 2.]);
+        assert_eq!(totals.take().work_ms, [0.; 9]);
+    }
 
     #[test]
     fn report_wait_sources_per_interval_and_rank_accumulated_reasons() {

@@ -2164,6 +2164,61 @@ fn read_records_single_pass<T, O>(
     }
 }
 
+#[inline]
+fn batch_stripes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::env_default_on("LARP_DESCRIPTOR_BATCH_STRIPES", "validate descriptor stripe runs"))
+}
+
+/// Consecutive slots in the same coarse group use the same writer counter.
+/// Load each payload independently, but validate the entire run once. Bound
+/// speculative work just as in the original batch reader. On a conflict,
+/// reread every affected slot using the scalar retry and parking protocol.
+#[inline]
+fn read_stripe_runs<T, O>(
+    entries: &[T],
+    out: &mut [O],
+    handle_of: impl Fn(&T) -> u64,
+    mut read: impl FnMut(u64) -> [u64; 4],
+    pack: impl Fn([u64; 4]) -> O,
+) {
+    use std::sync::atomic::Ordering;
+    debug_assert_eq!(stripe_shift(), COARSE_STRIPE_SHIFT);
+    const SHIFT: u32 = 5 + COARSE_STRIPE_SHIFT;
+    let mut i = 0;
+    while i < entries.len() {
+        let handle = handle_of(&entries[i]);
+        if handle == 0 || handle > u64::MAX - 31 {
+            out[i] = pack([0; 4]);
+            i += 1;
+            continue;
+        }
+        let counter = stripe(handle);
+        let before = counter.load(Ordering::Acquire);
+        if before & STRIPE_WRITERS != 0 {
+            out[i] = pack(read_striped(handle, || read(handle)));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let end = entries.len().min(start + 32);
+        out[i] = pack(read(handle));
+        i += 1;
+        while i < end {
+            let next = handle_of(&entries[i]);
+            if (next ^ handle) >> SHIFT != 0 || next == 0 || next > u64::MAX - 31 {
+                break;
+            }
+            out[i] = pack(read(next));
+            i += 1;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        if counter.load(Ordering::Relaxed) != before {
+            read_records_single_pass(&entries[start..i], &mut out[start..i], &handle_of, &mut read, &pack);
+        }
+    }
+}
+
 /// Share one acquire fence across up to 32 independent snapshots. As in
 /// `read_striped`, each record is coherent, not necessarily from one instant
 /// across the table. Keep the load injectable for atomic writer-race tests.
@@ -2183,6 +2238,13 @@ fn read_records_batch<T, O>(
         std::env::var_os("LARP_DESCRIPTOR_SINGLE_PASS").is_some_and(|v| v == "1")
     }) {
         return read_records_single_pass(entries, out, handle_of, read, pack);
+    }
+    // Keep the shared-fence reader on sparse tables. A dense prefix
+    // indicates adjacent slots can actually share the counter loads.
+    if stripe_shift() == COARSE_STRIPE_SHIFT && batch_stripes()
+        && (handle_of(&entries[0]) ^ handle_of(&entries[1])) >> (5 + COARSE_STRIPE_SHIFT) == 0
+    {
+        return read_stripe_runs(entries, out, handle_of, read, pack);
     }
     let mut pending: [MaybeUninit<(*const AtomicU64, u64)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
@@ -3116,6 +3178,37 @@ mod placed_view_tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn batch_stripes_default_on_with_opt_out() {
+        crate::perf_flags::check_default_on(
+            "descriptor::placed_view_tests::batch_stripes_default_on_with_opt_out",
+            ["LARP_DESCRIPTOR_BATCH_STRIPES"],
+            || [batch_stripes()],
+        );
+    }
+
+    #[test]
+    fn stripe_runs_retry_every_neighbor_and_keep_repeats_and_boundaries() {
+        if run_coarse("descriptor::placed_view_tests::stripe_runs_retry_every_neighbor_and_keep_repeats_and_boundaries") {
+            return;
+        }
+        // Simulate a writer completing on the second read. The first
+        // payload must be revalidated too, but the next group is independent.
+        let base = 0x1234_0000;
+        let handles = [0, base, base + 224, base, base + 256, u64::MAX];
+        let mut out = [[99; 4]; 6];
+        let mut calls = Vec::new();
+        read_stripe_runs(&handles, &mut out, |&h| h, |h| {
+            calls.push(h);
+            if calls.len() == 2 {
+                drop(writing(base));
+            }
+            [calls.len() as u64; 4]
+        }, std::convert::identity);
+        assert_eq!(calls, [base, base + 224, base, base, base + 224, base, base + 256]);
+        assert_eq!(out, [[0; 4], [4; 4], [5; 4], [6; 4], [7; 4], [0; 4]]);
     }
 
     #[test]

@@ -698,23 +698,20 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
 }
 
 /// `Host::submit`, on entry.
-pub(super) fn begin() {
-    if mode() == OFF {
-        return;
-    }
-    CALL.with(|c| {
-        if let Some(call) = c.borrow_mut().as_mut() {
-            call.begun = Some(Instant::now());
-            call.prepared.clear();
-        }
-    });
+/// Only split and report calls need a timestamp per prepared run. The
+/// submitting thread owns CALL for the entire synchronous submit scope.
+pub(super) fn begin() -> bool {
+    mode() != OFF && CALL.with(|c| {
+        let mut current = c.borrow_mut();
+        let Some(call) = current.as_mut() else { return false };
+        call.begun = Some(Instant::now());
+        call.prepared.clear();
+        true
+    })
 }
 
 /// `Host::submit`: a run's steps have run.
 pub(super) fn prepared() {
-    if mode() == OFF {
-        return;
-    }
     CALL.with(|c| {
         if let Some(call) = c.borrow_mut().as_mut() {
             // Live reporting only consumes the first and last timestamps.

@@ -1553,13 +1553,13 @@ struct WideBatch<T, F> {
 unsafe impl<T: Send, F: Sync> Sync for WideBatch<T, F> {}
 
 impl<T: Send, F: Fn(T) + Sync> WideBatch<T, F> {
-    fn new(items: Vec<T>, work: F) -> Self {
-        let len = items.len();
+    fn new(items: impl ExactSizeIterator<Item = T>, work: F) -> Self {
+        let items: Box<[_]> = items.map(|item| std::cell::UnsafeCell::new(Some(item))).collect();
         Self {
-            items: items.into_iter().map(|item| std::cell::UnsafeCell::new(Some(item))).collect(),
+            remaining: AtomicUsize::new(items.len()),
+            items,
             work,
             next: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(len),
             done: (Mutex::new(false), std::sync::Condvar::new()),
             panic: Mutex::new(None),
         }
@@ -1708,6 +1708,16 @@ fn workers() -> &'static Workers {
 /// job panic once the batch has completed.
 pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
     items: Vec<T>,
+    work: F,
+) {
+    wide_for_each_iter(items.into_iter(), work);
+}
+
+/// Consume the iterator here, before publishing any jobs. In particular
+/// a submission can drain its retained refresh buffer straight into the
+/// worker slots without first materializing a second Vec of refreshes.
+pub(crate) fn wide_for_each_iter<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
+    items: impl ExactSizeIterator<Item = T>,
     work: F,
 ) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
@@ -9306,8 +9316,9 @@ mod snapshot_pool_tests {
 #[cfg(test)]
 mod wide_pool_tests {
     use super::cold_skip;
-    use super::wide_for_each;
+    use super::{wide_for_each, wide_for_each_iter};
     use crate::watch::PAGE;
+    use std::sync::Mutex;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9351,6 +9362,23 @@ mod wide_pool_tests {
             s.fetch_add(v, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), 512 * 513 / 2);
+    }
+
+    #[test]
+    fn wide_drain_keeps_submit_storage_and_moves_each_job_once() {
+        let mut jobs = Vec::with_capacity(257);
+        let capacity = jobs.capacity();
+        for n in [0, 1, 257, 4] {
+            jobs.extend((0..n).map(Box::new));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let pushed = seen.clone();
+            wide_for_each_iter(jobs.drain(..), move |item| pushed.lock().unwrap().push(*item));
+            assert!(jobs.is_empty());
+            assert_eq!(jobs.capacity(), capacity);
+            let mut values = seen.lock().unwrap();
+            values.sort_unstable();
+            assert_eq!(*values, (0..n).collect::<Vec<_>>());
+        }
     }
 
     #[test]

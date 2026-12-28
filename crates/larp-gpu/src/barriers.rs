@@ -1138,14 +1138,21 @@ fn dedup_globals(kept: &mut Vec<Global>) {
 /// either step. When it is off, only the exact-duplicate removal and
 /// `FULL` collapse below run.
 fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
-    if merge_enabled && kept.len() > 1 {
-        if kept.contains(&FULL) {
-            // `FULL` covers every non-split entry; split halves keep
-            // their pairing beside it.
-            kept.retain(|&g| has_split(g));
-            kept.insert(0, FULL);
-            return;
-        }
+    if kept.len() <= 1 {
+        return;
+    }
+    if kept.len() == 2 && kept[0] == kept[1] && !has_split(kept[0]) {
+        kept.truncate(1);
+        return;
+    }
+    if kept.contains(&FULL) {
+        // `FULL` covers every non-split entry; split halves keep their
+        // pairing beside it even when the merge pass is off.
+        kept.retain(|&g| has_split(g));
+        kept.insert(0, FULL);
+        return;
+    }
+    if merge_enabled {
         // 1. Merge entries with identical sync masks when neither uses
         //    `NO_ACCESS` and the combined access pair still satisfies
         //    `Global::global_takes()`.
@@ -1157,9 +1164,7 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
             }
             let mut combined = false;
             for prev in &mut merged {
-                if has_split(*prev) {
-                    continue;
-                }
+                // Equal sync pairs imply prev is also non-split.
                 if prev.sync == g.sync
                     && let (Some(a0), Some(a1)) =
                         (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
@@ -1198,16 +1203,6 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
                 kept.push(g);
             }
         }
-        return;
-    }
-    if kept.len() <= 1 {
-        return;
-    }
-    if kept.contains(&FULL) {
-        // `FULL` covers every non-split entry; split halves keep their
-        // pairing beside it even when the merge pass is off.
-        kept.retain(|&g| has_split(g));
-        kept.insert(0, FULL);
         return;
     }
     let mut write = 0;
@@ -1295,13 +1290,11 @@ impl Read {
         }
         let at = self.copies.len() - 1;
         if let Some(twin) = twin {
-            let [from, to] = r.layout;
-            let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
-            let scoped_wait = emit_global && scoped_barriers() && pure_twin_wait(r);
+            let scoped_wait = twin_global && scoped_barriers() && pure_twin_wait(r);
             // Recording order can differ from execution order. Materialize
             // a registered depth UAV's plane before either twin_copy's
             // depth-only check or a scoped wait snapshots the resources.
-            if (copy == Some(false) || scoped_wait)
+            if (twin_copy == Some(false) || scoped_wait)
                 && twin.has_plane()
                 && twin.plane_if_made().is_none()
                 && crate::descriptor::host::has_registered_depth_plane_uav(r.resource)
@@ -1310,13 +1303,13 @@ impl Read {
             }
             if scoped_wait {
                 self.twin_waits.push(twin.clone());
-            } else if emit_global {
+            } else if twin_global {
                 // The shaders' unordered access is the twin's, a texture the
                 // entry does not name: its sync and access also as a global
                 // barrier when entering, leaving, or staying in a twin layout.
                 self.take(Global { sync: r.sync, access: r.access });
             }
-            if let Some(into_twin) = copy {
+            if let Some(into_twin) = twin_copy {
                 self.twins.push((into_twin, at, twin, r.sub));
             }
         }
@@ -1324,7 +1317,8 @@ impl Read {
     }
 
     fn push_texture(&mut self, at: usize, resource: *mut core::ffi::c_void, r: &TextureRecord, depth_unordered: bool) {
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let keep_srv = keep_srv_layout();
+        let [before, after] = [0, 1].map(|i| side_with(r.layout[i], r.access[i], r.sync[i], depth_unordered, keep_srv));
         #[cfg(feature = "diagnostics")]
         if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
             self.ranged_named.push(r.resource);
@@ -1758,8 +1752,23 @@ fn snapshot_barriers(
     // starts here with was_readable = false, including pooled slabs.
     // Distinct shadow slices can share a source, so deduplicate by buffer.
     let mut after: SnapshotBarriers = slabs.map(|dst| card_destination(compute, dst)).collect();
+    // Keep short runs allocation-free. Once there are many distinct
+    // buffers, stop walking all preceding 40-byte barriers per source.
+    // The set is only a membership test; emit in first-use order.
+    let mut seen: Option<crate::host::FastSet<*mut core::ffi::c_void>> = None;
+    let count = sources.size_hint().0;
     for src in sources {
-        if !before.iter().any(|b| b.resource == src) {
+        let fresh = if before.len() < 16 {
+            !before.iter().any(|b| b.resource == src)
+        } else {
+            seen.get_or_insert_with(|| {
+                let mut set = crate::host::FastSet::default();
+                set.reserve(count.min(4096));
+                set.extend(before.iter().map(|b| b.resource));
+                set
+            }).insert(src)
+        };
+        if fresh {
             let barrier = card_source(compute, src);
             before.push(barrier);
             after.push(reversed(barrier));
@@ -2226,6 +2235,10 @@ pub(crate) struct Batch {
     textures: Vec<Texture>,
     /// Number of textures queued before the single contiguous global group.
     prefix: usize,
+    /// Zero until a merge validates every queued texture. A nonzero
+    /// mask covers all their resources and proves no texture is an
+    /// ordering boundary. Textures only grow by appending until clear.
+    texture_mask: u64,
 }
 
 // SAFETY: texture pointers reference free-threaded D3D12 resources. The
@@ -2247,9 +2260,13 @@ fn subresources_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
     !valid(a) || !valid(b) || [0, 2, 4].into_iter().all(|i| a[i] < b[i] + b[i + 1] && b[i] < a[i] + a[i + 1])
 }
 
-fn ordering_boundary(globals: &[Global], textures: &[Texture]) -> bool {
+fn global_boundary(globals: &[Global]) -> bool {
     globals.iter().any(|&g| g == FULL || has_split(g) || g.access.contains(&ACCESS_NO_ACCESS))
-        || textures.iter().any(Texture::ordering_boundary)
+}
+
+fn resource_bit(resource: *mut core::ffi::c_void) -> u64 {
+    let hash = (resource.addr() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    1 << (hash >> 58)
 }
 
 fn mixed_barriers_enabled() -> bool {
@@ -2277,7 +2294,7 @@ fn mixed_hazard(textures: &[Texture], globals: &[Global]) -> bool {
 
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
-        Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0 }
+        Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0, texture_mask: 0 }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -2288,6 +2305,7 @@ impl Batch {
         self.globals.clear();
         self.textures.clear();
         self.prefix = 0;
+        self.texture_mask = 0;
         // Do not retain an exceptional run spanning many groups on
         // every pooled command list. Keep up to one full group per kind.
         if self.globals.capacity() > MOST_RECORDS as usize {
@@ -2304,6 +2322,33 @@ impl Batch {
         self.try_merge_with(globals, textures, mixed_barriers_enabled())
     }
 
+    /// Check the first batch lazily, since a single call needs no merge
+    /// checks. Later appends only check the incoming textures. A bit hit
+    /// still needs the exact resource and subresource overlap test.
+    fn merged_texture_mask(&self, textures: &[Texture]) -> Option<u64> {
+        let mut queued = self.texture_mask;
+        if queued == 0 {
+            for a in &self.textures {
+                if a.ordering_boundary() {
+                    return None;
+                }
+                queued |= resource_bit(a.resource);
+            }
+        }
+        let mut combined = queued;
+        for b in textures {
+            let bit = resource_bit(b.resource);
+            if b.ordering_boundary()
+                || (queued & bit != 0
+                    && self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub)))
+            {
+                return None;
+            }
+            combined |= bit;
+        }
+        Some(combined)
+    }
+
     fn try_merge_with(&mut self, globals: &[Global], textures: &[Texture], mixed: bool) -> bool {
         if globals.is_empty() && textures.is_empty() {
             return true;
@@ -2312,14 +2357,13 @@ impl Batch {
             if self.full() && globals == [FULL] && textures.is_empty() {
                 return true;
             }
-            if ordering_boundary(&self.globals, &self.textures)
-                || ordering_boundary(globals, textures)
-                || textures.iter().any(|b| {
-                    self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
-                })
-            {
+            // Merging globals may have produced FULL, so recheck them.
+            if global_boundary(&self.globals) || global_boundary(globals) {
                 return false;
             }
+            let Some(mask) = self.merged_texture_mask(textures) else {
+                return false;
+            };
             if !self.textures.is_empty() && !globals.is_empty() {
                 // G,T,G needs two distinct global groups. Never deduplicate
                 // globals across intervening transitions.
@@ -2330,6 +2374,7 @@ impl Batch {
                 }
                 self.prefix = self.textures.len();
             }
+            self.texture_mask = mask;
         }
         if !globals.is_empty() {
             let had_globals = !self.globals.is_empty();
@@ -3204,6 +3249,33 @@ mod tests {
     }
 
     #[test]
+    fn texture_mask_keeps_exact_conflicts_through_collisions_rejection_and_reset() {
+        let a = transition(0, 0);
+        let address = (1..=1024usize)
+            .map(|n| (n * 256) as *mut core::ffi::c_void)
+            .find(|&p| resource_bit(p) == resource_bit(a.resource))
+            .unwrap();
+        let b = Texture { resource: address, ..a };
+        let c = Texture { resource: std::ptr::dangling_mut(), ..a };
+        assert_ne!(resource_bit(a.resource), resource_bit(c.resource));
+        let mut batch = Batch::new(&[], &[a]);
+        assert!(batch.try_merge(&[], &[b]));
+        assert_eq!(batch.texture_mask, resource_bit(a.resource));
+        assert!(!batch.try_merge(&[], &[c, b]));
+        assert_eq!(batch.texture_mask, resource_bit(a.resource));
+        assert_eq!(batch.textures.len(), 2);
+        assert!(batch.try_merge(&[], &[c, transition(1, 0)]));
+        let mut copy = batch.clone();
+        for conflict in [a, b, c, transition(1, 0)] {
+            assert!(!copy.try_merge(&[], &[conflict]));
+        }
+        batch.clear();
+        assert_eq!(batch.texture_mask, 0);
+        assert!(batch.try_merge(&[], &[Texture { flags: BARRIER_FLAG_DISCARD, ..a }]));
+        assert!(!batch.try_merge(&[], &[c]));
+    }
+
+    #[test]
     fn coalescing_deduplicates_globals_without_subsuming_common() {
         let common = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_COMMON; 2] };
         let specific = Global { sync: [SYNC_ALL_SHADING; 2], access: [ACCESS_SHADER_RESOURCE; 2] };
@@ -3573,6 +3645,22 @@ mod tests {
             merge_access(ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE),
             Some(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE)
         );
+    }
+
+    #[test]
+    fn repeated_buffer_barriers_preserve_split_halves_and_first_scope() {
+        let scope = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_SHADER_RESOURCE; 2] };
+        let split = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], ..scope };
+        for merge in [false, true] {
+            let mut pair = vec![split, split];
+            dedup_globals_with(&mut pair, merge);
+            assert_eq!(pair.len(), if merge { 2 } else { 1 });
+            for count in [2, MOST_RECORDS as usize] {
+                let mut group = vec![scope; count];
+                dedup_globals_with(&mut group, merge);
+                assert_eq!(group, [scope]);
+            }
+        }
     }
 
     #[test]
@@ -4203,6 +4291,22 @@ mod copy_source_layout_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn snapshot_sources_keep_first_use_order_across_the_set_threshold() {
+        let sources: Vec<_> = (1..=96usize).map(|i| (i * 4096) as *mut core::ffi::c_void).collect();
+        let repeated = sources[..16].iter().chain(sources.iter()).chain(sources.iter().rev()).copied();
+        let (before, after) = snapshot_barriers(false, repeated, [sources[0]].into_iter());
+        assert_eq!(before.len(), sources.len());
+        assert_eq!(after.len(), sources.len() + 1);
+        assert_eq!(after[0].resource, sources[0]);
+        for (i, &source) in sources.iter().enumerate() {
+            assert_eq!(before[i].resource, source);
+            assert_eq!(after[i + 1].resource, source);
+            assert_eq!(after[i + 1].sync, reversed(before[i]).sync);
+            assert_eq!(after[i + 1].access, reversed(before[i]).access);
         }
     }
 
