@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "leek_build_setup"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "embed-resource",
  "zip",

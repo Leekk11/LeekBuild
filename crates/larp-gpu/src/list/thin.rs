@@ -63,6 +63,12 @@ fn chunk() -> usize {
     CHUNK
 }
 
+#[inline]
+fn fast_replay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_THIN_REPLAY"))
+}
+
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
 /// more share the last.
 const MOST_THREADS: usize = 32;
@@ -633,7 +639,7 @@ impl Front {
         let word_count = words.len() as u64;
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push(words);
+            inner.push_chunk(words, fast_replay());
             inner.advance_by(&recording.handed_words, word_count);
             inner.advance(&recording.handed);
             // Keep the front's allocation warm. Membership spans chunks,
@@ -693,7 +699,7 @@ impl Front {
             let words = std::mem::take(&mut self.words);
             let count = words.len() as u64;
             let mut inner = held(&recording.inner);
-            inner.chunks.push(words);
+            inner.push_chunk(words, fast_replay());
             inner.advance_by(&recording.handed_words, count);
             inner.advance(&recording.handed);
             inner.refs.append(&mut self.refs);
@@ -800,7 +806,7 @@ fn take_word_buf() -> Vec<u64> {
     first
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
+fn give_back(streams: Chunks) {
     give_back_to(streams, &WORDS);
 }
 
@@ -2491,12 +2497,22 @@ pub(crate) struct Recording {
     placer: AtomicU64,
 }
 
+// Only the Vec header is inline. Reallocation never moves command words.
+type Chunks = smallvec::SmallVec<[Vec<u64>; 1]>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum NewBack {
+    Allocate,
+    Append(usize),
+    Lookup,
+}
+
 #[derive(Default)]
 struct Inner {
     trace: Option<Arc<RecordingTrace>>,
     /// Keep translated chunks in front of the pending ones. Commands can
     /// name places in their buffers until CLOSE.
-    chunks: Vec<Vec<u64>>,
+    chunks: Chunks,
     finished: usize,
     /// COM objects (`This`) pinned via `AddRef` for the duration of this
     /// recording; released after `CLOSE` finishes translating or on `Drop`.
@@ -2550,6 +2566,28 @@ impl Inner {
         count.store(count.load(Relaxed).wrapping_add(delta), Release);
     }
 
+    fn push_chunk(&mut self, words: Vec<u64>, inline: bool) {
+        // Match Vec's initial capacity for larger lists and the control path.
+        if !self.chunks.spilled() && (!inline || !self.chunks.is_empty()) {
+            self.chunks.reserve_exact(4 - self.chunks.len());
+        }
+        self.chunks.push(words);
+    }
+
+    /// The scheduled worker has exclusive translation rights. Placement
+    /// installs a carrier before scheduling, and this Inner pins its list
+    /// until the recording drops. Never take the head's lock under ours.
+    fn new_back(&self, fast: bool) -> NewBack {
+        if !fast {
+            return NewBack::Lookup;
+        }
+        let Some(head) = &self.carrier else { return NewBack::Allocate };
+        match head.back_ptr.load(Acquire) {
+            0 => NewBack::Lookup,
+            ptr => NewBack::Append(ptr),
+        }
+    }
+
     fn has_pending(&self) -> bool {
         self.finished < self.chunks.len()
     }
@@ -2566,17 +2604,17 @@ impl Inner {
         self.finished += 1;
     }
 
-    fn take_finished(&mut self) -> Vec<Vec<u64>> {
+    fn take_finished(&mut self) -> Chunks {
         let mut chunks = std::mem::take(&mut self.chunks);
         let finished = std::mem::take(&mut self.finished);
         // CLOSE normally ends the stream. Leave any later chunks queued.
         if finished < chunks.len() {
-            self.chunks = chunks.split_off(finished);
+            self.chunks.extend(chunks.drain(finished..));
         }
         chunks
     }
 
-    fn take_all(&mut self) -> Vec<Vec<u64>> {
+    fn take_all(&mut self) -> Chunks {
         let mut chunks = std::mem::take(&mut self.chunks);
         let finished = std::mem::take(&mut self.finished);
         if finished < chunks.len() {
@@ -2898,7 +2936,7 @@ impl Recording {
         let mut timing = None;
         let mut back: This = std::ptr::null();
         loop {
-            let (chunk, wake_done, need_back) = {
+            let (chunk, wake_done, new_back) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
                     if let Some(t) = inner.trace_mut() && let Some(sample) = timing.take() {
@@ -2951,7 +2989,7 @@ impl Recording {
                             // (A placed recording is closed: nothing follows its CLOSE.)
                             return Some(next);
                         }
-                        (next_chunk?, false, false)
+                        (next_chunk?, false, None)
                     } else {
                         completed += 1;
                         // When a burst starts mid-recording, return excess
@@ -2996,7 +3034,7 @@ impl Recording {
                             }
                             return None;
                         }
-                        (next_chunk.unwrap(), wake, false)
+                        (next_chunk.unwrap(), wake, None)
                     }
                 } else {
                     let Some(chunk) = inner.next_chunk() else {
@@ -3012,11 +3050,12 @@ impl Recording {
                         tracing = true;
                         t.resume(std::time::Instant::now());
                     }
-                    let existing_back = inner.back;
-                    if existing_back != 0 {
-                        back = existing_back as This;
+                    if inner.back != 0 {
+                        back = inner.back as This;
+                        (chunk, false, None)
+                    } else {
+                        (chunk, false, Some(inner.new_back(fast_replay())))
                     }
-                    (chunk, false, existing_back == 0)
                 }
             };
             if wake_done {
@@ -3024,14 +3063,19 @@ impl Recording {
             }
             // Allocate/pop the host back-list off `self.inner` so recording and
             // submitting threads never stall behind `BACKS` or `CreateCommandList`.
-            if need_back {
-                // Behind another recording in its list ([`carriers`]): that
-                // one's, which this recording names and does not own.
-                let carrier = held(&self.inner).carrier.clone();
+            if let Some(source) = new_back {
+                let carrier = match source {
+                    NewBack::Allocate => None,
+                    NewBack::Append(ptr) => Some(ptr),
+                    NewBack::Lookup => {
+                        let head = held(&self.inner).carrier.clone();
+                        head.map(|h| h.back() as usize)
+                    }
+                };
                 let b = match carrier {
-                    Some(head) => {
+                    Some(ptr) => {
                         self.appended.store(true, Release);
-                        head.back() as usize
+                        ptr
                     }
                     None => {
                         let b = back_list(self.kind) as usize;
@@ -5430,6 +5474,28 @@ fn translate_run<'a>(
     None
 }
 
+/// A single carried group needs only a stack header. Its records already
+/// live in the chunk, just as for each group of the general path.
+#[inline]
+fn replay_groups(w: &[u64], n: usize, fast: bool, emit: impl FnOnce(&[Group])) {
+    let mut from = 2 + n;
+    let mut decode = |head: u64| {
+        let (kind, count) = (head as u32, (head >> 32) as u32);
+        let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
+        let records = at(w, from, bytes);
+        from += bytes.div_ceil(8);
+        Group { kind, count, records }
+    };
+    if n == 1 && fast {
+        return emit(&[decode(w[2])]);
+    }
+    let mut groups: smallvec::SmallVec<[Group; 8]> = smallvec::SmallVec::with_capacity(n);
+    for &head in &w[2..2 + n] {
+        groups.push(decode(head));
+    }
+    emit(&groups);
+}
+
 /// The rest of [`translate`]: a call made on the list itself, not on its
 /// borrowed recording. Whether it closed the list.
 #[inline(never)]
@@ -5470,16 +5536,9 @@ fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool
                 super::barrier_groups(list, n as u32, std::ptr::null());
                 return false;
             }
-            let mut groups: smallvec::SmallVec<[Group; 8]> = smallvec::SmallVec::with_capacity(n);
-            let mut from = 2 + n;
-            for k in 0..n {
-                let head = w[2 + k];
-                let (kind, count) = (head as u32, (head >> 32) as u32);
-                let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
-                groups.push(Group { kind, count, records: at(w, from, bytes) });
-                from += bytes.div_ceil(8);
-            }
-            super::barrier_groups(list, n as u32, groups.as_ptr().cast());
+            replay_groups(w, n, fast_replay(), |groups| {
+                super::barrier_groups(list, n as u32, groups.as_ptr().cast());
+            });
         }
         CLEAR_RTV => {
             super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
@@ -6668,7 +6727,7 @@ mod scheduler_tests {
             inner.finish_chunk(next);
         }
         assert!(!inner.has_pending());
-        assert_eq!(inner.take_finished(), [vec![0], vec![11], vec![22]]);
+        assert_eq!(inner.take_finished().as_slice(), [vec![0], vec![11], vec![22]]);
     }
 
     #[test]
@@ -9394,6 +9453,39 @@ mod chunk_tests {
     }
 
     #[test]
+    fn inline_chunk_and_heap_control_keep_the_same_payload_through_spill() {
+        for fast in [true, false] {
+            let mut inner = Inner::default();
+            let words = vec![RESET, 0];
+            let base = words.as_ptr();
+            inner.push_chunk(words, fast);
+            assert_eq!(inner.chunks.spilled(), !fast);
+            let first = inner.next_chunk().unwrap();
+            inner.push_chunk(vec![CLOSE], fast);
+            assert!(inner.chunks.spilled());
+            inner.finish_chunk(first);
+            let finished = inner.take_finished();
+            assert_eq!(finished.len(), 1);
+            assert_eq!(finished[0].as_ptr(), base);
+            assert_eq!(inner.next_chunk().unwrap(), [CLOSE]);
+        }
+    }
+
+    #[test]
+    fn first_chunk_reuses_pinned_carrier_only_after_publication() {
+        let mut inner = Inner::default();
+        assert_eq!(inner.new_back(true), NewBack::Allocate);
+        assert_eq!(inner.new_back(false), NewBack::Lookup);
+        let head = Arc::new(Recording::new(0));
+        inner.carrier = Some(head.clone());
+        assert_eq!(inner.new_back(true), NewBack::Lookup);
+        head.back_ptr.store(123, Release);
+        assert_eq!(inner.new_back(true), NewBack::Append(123));
+        assert_eq!(inner.new_back(false), NewBack::Lookup);
+        assert_eq!(Arc::strong_count(&head), 2);
+    }
+
+    #[test]
     fn appending_during_translation_preserves_order_and_word_addresses() {
         let mut inner = Inner::default();
         inner.chunks.push(vec![0]);
@@ -9425,12 +9517,12 @@ mod chunk_tests {
         inner.chunks.extend([vec![1], vec![2], vec![3]]);
         let first = inner.next_chunk().unwrap();
         inner.finish_chunk(first);
-        assert_eq!(inner.take_finished(), [vec![1]]);
+        assert_eq!(inner.take_finished().as_slice(), [vec![1]]);
         let second = inner.next_chunk().unwrap();
         assert_eq!(second, [2]);
         inner.finish_chunk(second);
         inner.chunks.push(vec![4]);
-        assert_eq!(inner.take_all(), [vec![3], vec![4], vec![2]]);
+        assert_eq!(inner.take_all().as_slice(), [vec![3], vec![4], vec![2]]);
     }
 
     #[test]
@@ -9440,7 +9532,7 @@ mod chunk_tests {
         let first = inner.next_chunk().unwrap();
         inner.finish_chunk(first);
         drop(inner.next_chunk().unwrap());
-        assert_eq!(inner.take_all(), [vec![3], vec![1]]);
+        assert_eq!(inner.take_all().as_slice(), [vec![3], vec![1]]);
     }
 
     #[test]
@@ -9910,6 +10002,25 @@ mod upload_tests {
         let (draws, dispatches) = super::super::take_counts();
         assert!(draws >= 12, "expected at least 12 sharded draws across 4 threads, got {draws}");
         assert!(dispatches >= 8, "expected at least 8 sharded dispatches across 4 threads, got {dispatches}");
+    }
+
+    #[test]
+    fn replay_borrows_the_same_single_barrier_payload_as_the_general_decoder() {
+        for kind in 0..=2 {
+            for count in [0u32, 1, 3] {
+                let size = super::group_record_size(kind).unwrap() * count as usize;
+                let mut words = vec![1, 1, u64::from(kind) | u64::from(count) << 32];
+                words.resize(3 + size / 8, 0xab);
+                let expected: *const u8 = if count == 0 { std::ptr::null() } else { words[3..].as_ptr().cast() };
+                for fast in [false, true] {
+                    super::replay_groups(&words, 1, fast, |groups| {
+                        assert_eq!(groups.len(), 1);
+                        let g = groups[0];
+                        assert_eq!((g.kind, g.count, g.records), (kind, count, expected));
+                    });
+                }
+            }
+        }
     }
 
     #[test]

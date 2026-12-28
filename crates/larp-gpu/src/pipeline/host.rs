@@ -1156,6 +1156,9 @@ impl BindNeeds {
 /// data volatility depending on the other stage.
 pub(crate) struct HostPipeline {
     built: BuiltPipeline,
+    /// Process-local identity of this immutable binding plan, independent of
+    /// recycled title addresses or driver-interned PSO/root objects.
+    pub(crate) bind_id: u64,
     pub(crate) bind_needs: BindNeeds,
     /// A list bound it once (`crate::draw::State::bind`), for the card
     /// memory ledger's count of first binds (`crate::ledger`).
@@ -1543,7 +1546,9 @@ impl HostPipeline {
             [stage] if built.compute => super::rr_raw::RawSibling::of(stage, &built.root),
             _ => None,
         };
+        static NEXT_BIND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Some(HostPipeline {
+            bind_id: NEXT_BIND.fetch_add(1, Relaxed),
             bind_needs: BindNeeds::for_stages(&built.stages),
             first_bound: AtomicBool::new(false),
             built, indirect, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,

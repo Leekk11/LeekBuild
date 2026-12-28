@@ -60,6 +60,8 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_OPT_PSO_L1", "LARP_OPT_FIXED_REPLAY", "LARP_OPT_FEED_KEEP_UPLOAD",
+    "LARP_OPT_SHADOW_AVX2", "LARP_OPT_THIN_REPLAY",
     "LARP_SNAPSHOT_SCATTER",
     "LARP_QUEUE_COALESCE",
     "LARP_CACHE_GC",
@@ -1627,8 +1629,12 @@ mod tests {
     fn streaming_controls_do_not_change_blob_or_warm_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in ["LARP_STREAM_BURST", "LARP_DSTORAGE_PRESSURE_CACHE", "LARP_BIND_PLAN",
-                    "LARP_CARD_BEFORE_CACHE", "LARP_MIP_EARLY", "LARP_PSO_FIRST_BIND_LOCK"] {
+        for key in [
+            "LARP_OPT_PSO_L1", "LARP_OPT_FIXED_REPLAY", "LARP_OPT_FEED_KEEP_UPLOAD",
+            "LARP_OPT_SHADOW_AVX2", "LARP_OPT_THIN_REPLAY",
+            "LARP_STREAM_BURST", "LARP_DSTORAGE_PRESSURE_CACHE", "LARP_BIND_PLAN",
+            "LARP_CARD_BEFORE_CACHE", "LARP_MIP_EARLY", "LARP_PSO_FIRST_BIND_LOCK",
+        ] {
             assert!(RUNTIME_ONLY.contains(&key));
             assert!(!affects_blobs(OsStr::new(key)));
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));

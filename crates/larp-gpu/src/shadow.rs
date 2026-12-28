@@ -1467,8 +1467,101 @@ fn plan_stale_piece_spans(
 // Only the first or last unequal chunk needs a byte-wise search.
 const DIFF_CHUNK: usize = 32;
 
+/// Compare a full cache-line pair with a single branch on the common
+/// unchanged path. On a hit, reuse the four comparisons to locate the byte.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn difference_avx2<const BACK: bool>(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::*;
+
+    let mut lo = 0;
+    let mut hi = a.len().min(b.len());
+    while hi - lo >= 128 {
+        let base = if BACK { hi - 128 } else { lo };
+        // SAFETY: [base, base + 128) lies in the common prefix. Each of the
+        // four adjacent 32-byte loads is unaligned and stays within it.
+        let eq = unsafe {
+            let x = a.as_ptr().add(base).cast::<__m256i>();
+            let y = b.as_ptr().add(base).cast::<__m256i>();
+            [
+                _mm256_cmpeq_epi8(_mm256_loadu_si256(x), _mm256_loadu_si256(y)),
+                _mm256_cmpeq_epi8(_mm256_loadu_si256(x.add(1)), _mm256_loadu_si256(y.add(1))),
+                _mm256_cmpeq_epi8(_mm256_loadu_si256(x.add(2)), _mm256_loadu_si256(y.add(2))),
+                _mm256_cmpeq_epi8(_mm256_loadu_si256(x.add(3)), _mm256_loadu_si256(y.add(3))),
+            ]
+        };
+        let all = _mm256_and_si256(_mm256_and_si256(eq[0], eq[1]), _mm256_and_si256(eq[2], eq[3]));
+        if _mm256_movemask_epi8(all) != -1 {
+            for j in 0..4 {
+                let lane = if BACK { 3 - j } else { j };
+                let changed = !(_mm256_movemask_epi8(eq[lane]) as u32);
+                if changed != 0 {
+                    let byte = if BACK { 31 - changed.leading_zeros() } else { changed.trailing_zeros() };
+                    return Some(base + lane * 32 + byte as usize);
+                }
+            }
+        }
+        if BACK {
+            hi -= 128;
+        } else {
+            lo += 128;
+        }
+    }
+    let tail = if BACK {
+        last_difference_portable(&a[lo..hi], &b[lo..hi])
+    } else {
+        first_difference_portable(&a[lo..hi], &b[lo..hi])
+    };
+    tail.map(|i| lo + i)
+}
+
+#[inline]
+fn difference<const BACK: bool>(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len()) >= 128 {
+        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *AVX2.get_or_init(|| crate::draw::opt_flag("LARP_OPT_SHADOW_AVX2") && std::is_x86_feature_detected!("avx2")) {
+            // SAFETY: CPU support was checked when caching the dispatch.
+            return unsafe { difference_avx2::<BACK>(a, b) };
+        }
+    }
+    if BACK { last_difference_portable(a, b) } else { first_difference_portable(a, b) }
+}
+
+#[test]
+fn diff_edges_match_scalar_across_unaligned_blocks_and_unequal_lengths() {
+    let a = [0x55; 530];
+    let mut b = a;
+    for len in [0, 1, 31, 32, 127, 128, 129, 255, 256, 257, 511, 512, 513] {
+        let x = &a[1..1 + len];
+        let y = &mut b[5..5 + len + 1];
+        y.fill(0x55);
+        y[len] = 0;
+        for i in 0..=len {
+            y[i] ^= 0x80;
+            let first = x.iter().zip(y.iter()).position(|(a, b)| a != b);
+            let last = x.iter().zip(y.iter()).rposition(|(a, b)| a != b);
+            assert_eq!(first_difference(x, y), first);
+            assert_eq!(last_difference(y, x), last);
+            assert_eq!(first_difference_portable(x, y), first);
+            assert_eq!(last_difference_portable(y, x), last);
+            y[i] ^= 0x80;
+        }
+        if len >= 128 {
+            y[31] ^= 0xff;
+            y[len - 32] ^= 1;
+            assert_eq!(first_difference(x, y), Some(31));
+            assert_eq!(last_difference(x, y), Some(len - 32));
+        }
+    }
+}
+
 /// Where `a` and `b` first differ within their common length.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    difference::<false>(a, b)
+}
+
+fn first_difference_portable(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -1481,6 +1574,10 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
 
 /// Where `a` and `b` last differ within their common length.
 fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    difference::<true>(a, b)
+}
+
+fn last_difference_portable(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();

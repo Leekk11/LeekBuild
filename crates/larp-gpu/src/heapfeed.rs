@@ -893,6 +893,113 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Staging already recycles the mapped arenas for small copies. Only direct
+// cuts over its threshold get a dedicated allocation on every announcement.
+// Keep at most two of those across *all* shards, including in-flight entries.
+const WARM_MAX: u64 = 16 << 20;
+const WARM_TOTAL: u64 = 24 << 20;
+const WARM_IDLE_MS: u64 = 5_000;
+
+struct WarmUpload<B> {
+    buffer: B,
+    data: usize,
+    bytes: u64,
+    submission: u64,
+    since: u64,
+}
+
+type WarmPool<B> = [Option<WarmUpload<B>>; 2];
+static WARM: Mutex<WarmPool<ID3D12Resource>> = Mutex::new([None, None]);
+
+fn keep_uploads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_OPT_FEED_KEEP_UPLOAD";
+        std::env::var(name).is_ok_and(|v| v.trim() == "1") && crate::draw::opt_flag(name)
+    })
+}
+
+fn warm_size(bytes: u64) -> bool {
+    bytes > crate::staging::ARENA_PIECE_MOST && bytes <= WARM_MAX
+}
+
+fn warm_slot<B>(pool: &mut WarmPool<B>, bytes: u64) -> Option<&mut Option<WarmUpload<B>>> {
+    if !warm_size(bytes) || pool.iter().flatten().map(|u| u.bytes).sum::<u64>() + bytes > WARM_TOTAL {
+        return None;
+    }
+    pool.iter_mut().find(|u| u.is_none())
+}
+
+fn take_warm<B>(pool: &mut WarmPool<B>, bytes: u64, finished: u64) -> Option<WarmUpload<B>> {
+    pool.iter_mut().find(|slot| {
+        slot.as_ref().is_some_and(|u| u.bytes == bytes && u.submission <= finished)
+    })?.take()
+}
+
+fn trim_warm<B>(pool: &mut WarmPool<B>, finished: u64, now: u64, pressure: bool, released: &mut Vec<B>) {
+    for slot in pool {
+        if let Some(upload) = slot.take_if(|u| {
+            u.submission <= finished && (pressure || now.saturating_sub(u.since) >= WARM_IDLE_MS)
+        }) {
+            released.push(upload.buffer);
+        }
+    }
+}
+
+#[inline]
+fn cut_direct(staging: &mut Staging, bytes: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
+    // A caller can hold the feed or a shard. Never wait here. A completed
+    // entry transfers its sole writable mapping to exactly one writer.
+    if warm_size(bytes) && made.is_none() && keep_uploads() && !crate::heaps::low_ram()
+        && let Ok(mut pool) = WARM.try_lock()
+        && let Some(u) = take_warm(&mut pool, bytes, crate::host::finished())
+    {
+        return Ok(Piece { buffer: u.buffer, offset: 0, data: u.data as *mut u8, arena: None });
+    }
+    staging.cut_from(bytes, made)
+}
+
+fn retire_direct(buffer: ID3D12Resource, data: usize, bytes: u64, submission: u64) {
+    // A retried cut may use a larger allocation after ownership changed.
+    // SAFETY: this dedicated resource remains live and mapped from offset zero.
+    if warm_size(bytes) && keep_uploads() && !crate::heaps::low_ram()
+        && unsafe { buffer.GetDesc() }.Width == bytes
+        && let Ok(mut pool) = WARM.try_lock()
+        && let Some(slot) = warm_slot(&mut pool, bytes)
+    {
+        *slot = Some(WarmUpload { buffer, data, bytes, submission, since: crate::host::now_ms() });
+        return;
+    }
+    crate::host::retire(buffer);
+}
+
+#[test]
+fn dedicated_uploads_obey_fences_pressure_and_global_caps() {
+    let mib = 1 << 20;
+    let entry = |id, bytes, submission| WarmUpload { buffer: id, data: 0, bytes, submission, since: 20 };
+    let mut pool = [None, None];
+    assert!(warm_slot(&mut pool, 4 * mib).is_none());
+    assert!(warm_slot(&mut pool, 16 * mib + 1).is_none());
+    *warm_slot(&mut pool, 16 * mib).unwrap() = Some(entry(1, 16 * mib, 10));
+    assert!(warm_slot(&mut pool, 9 * mib).is_none());
+    *warm_slot(&mut pool, 8 * mib).unwrap() = Some(entry(2, 8 * mib, 11));
+    assert!(take_warm(&mut pool, 16 * mib, 9).is_none());
+    assert!(take_warm(&mut pool, 7 * mib, 11).is_none());
+    assert_eq!(take_warm(&mut pool, 16 * mib, 10).unwrap().buffer, 1);
+    assert!(take_warm(&mut pool, 16 * mib, 11).is_none());
+    *warm_slot(&mut pool, 5 * mib).unwrap() = Some(entry(3, 5 * mib, 12));
+    assert!(warm_slot(&mut pool, 5 * mib).is_none());
+    let mut released = Vec::new();
+    trim_warm(&mut pool, 11, 21, false, &mut released);
+    assert!(released.is_empty());
+    trim_warm(&mut pool, 11, 21, true, &mut released);
+    assert_eq!(released, [2]);
+    trim_warm(&mut pool, 11, 20 + WARM_IDLE_MS, false, &mut released);
+    assert_eq!(released, [2]);
+    trim_warm(&mut pool, 12, 20 + WARM_IDLE_MS, false, &mut released);
+    assert_eq!(released, [2, 3]);
+}
+
 /// Releases idle upload arenas of the feed and of its shards ([`shards`]).
 ///
 /// Each arena is an upload buffer of its own, so letting one go destroys
@@ -906,6 +1013,9 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let Some(mut released) = trim_unlocked(&FEED, |feed| feed.staging.trim(finished, now)) else {
         return;
     };
+    if keep_uploads() && let Ok(mut pool) = WARM.try_lock() {
+        trim_warm(&mut pool, finished, now, crate::heaps::low_ram(), &mut released);
+    }
     for shard in shards() {
         released.extend(trim_unlocked(shard, |shard| shard.staging.trim(finished, now)).unwrap_or_default());
     }
@@ -1331,7 +1441,7 @@ impl Feed {
         let data = if let Some(data) = extend {
             data
         } else {
-            let piece = self.staging.cut_from(len, made)?;
+            let piece = cut_direct(&mut self.staging, len, made)?;
             let data = piece.data;
             self.push_queued(piece, at, len);
             data
@@ -1984,7 +2094,7 @@ impl Shard {
         event: Event,
         made: &mut Option<Made>,
     ) -> Result<Pending, Want> {
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(byte_len as u64, made)?;
+        let Piece { buffer, offset, data, arena } = cut_direct(&mut self.staging, byte_len as u64, made)?;
         let writer = &SHARD_WRITING[index].0[GENERATION.load(Ordering::Relaxed) & 1];
         writer.fetch_add(1, Ordering::AcqRel);
         let (at, len) = ((from - start) as u64, byte_len as u64);
@@ -4219,8 +4329,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued.drain(..) {
-        if q.arena.is_none() && q.pieces > 0 && let Upload::Direct { buffer, .. } = q.source {
-            crate::host::retire(buffer);
+        if q.arena.is_none() && q.pieces > 0 && let Upload::Direct { buffer, data } = q.source {
+            debug_assert_eq!(q.offset, 0);
+            retire_direct(buffer, data, q.len, number);
         }
     }
     for chunk in chunks.drain(..) {

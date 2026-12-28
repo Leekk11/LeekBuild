@@ -26,7 +26,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
-use crate::pipeline::host::{HostPipeline, QuadVariant, RectMode, ViewGroup, ViewUse, VIEW_INPUTS};
+use crate::pipeline::host::{BindNeeds, HostPipeline, QuadVariant, RectMode, ViewGroup, ViewUse, VIEW_INPUTS};
 use crate::shadow::UploadUnavailable;
 use crate::tablefill::Described;
 
@@ -828,6 +828,35 @@ fn recycled_heap_address_invalidates_cached_tables_and_retains_new_buffers() {
     list.release();
 }
 
+/// Only records *completed* stock binds. A hit proves that the list already
+/// owns both COM objects and that FirstBind has returned for this PSO. It says
+/// nothing about the active state, descriptors or root arguments.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct BoundPlan {
+    list: u64,
+    id: u64,
+    pso: usize,
+    root: usize,
+    needs: BindNeeds,
+}
+
+#[derive(Default)]
+struct BindL1(Option<Box<[BoundPlan; 64]>>);
+
+impl BindL1 {
+    #[inline]
+    fn get(&self, list: u64, id: u64) -> Option<BoundPlan> {
+        let slot = &self.0.as_ref()?[id as usize & 63];
+        (slot.id == id && slot.list == list && id != 0).then_some(*slot)
+    }
+
+    #[inline]
+    fn insert(&mut self, plan: BoundPlan) {
+        let slots = self.0.get_or_insert_with(|| Box::new([BoundPlan::default(); 64]));
+        slots[plan.id as usize & 63] = plan;
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -865,6 +894,9 @@ pub(crate) struct State {
     /// graphics draw (`State::flush_replay`), avoiding COM calls and RTV/DSV
     /// creation on empty, trailing `end_at_write`, or compute-only lists.
     pending_replay: bool,
+    /// Known native values before the first graphics draw of this recording.
+    /// Never inferred from pending title setters or a foreign pass.
+    replay_fixed: ReplayFixed,
     /// A foreign pass (`after_foreign`, `twin_out` plane pass) may have left
     /// non-null targets bound on the host list; cleared by `flush_replay`.
     dirty_targets: bool,
@@ -927,6 +959,7 @@ pub(crate) struct State {
     raw_binding: Option<Box<RawBinding>>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    bind_l1: BindL1,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -1128,6 +1161,8 @@ pub(crate) struct State {
 #[derive(Clone, Copy)]
 struct DrawFlags {
     bind_plan: bool,
+    pso_l1: bool,
+    fixed_replay: bool,
     carry_stream_isolate: bool,
     transient_keep_on_stream: bool,
     #[cfg(target_arch = "x86_64")]
@@ -1153,8 +1188,12 @@ impl Default for DrawFlags {
         static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static PSO_L1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static FIXED_REPLAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static BIND_PLAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Self {
+            pso_l1: *PSO_L1.get_or_init(|| opt_flag("LARP_OPT_PSO_L1")),
+            fixed_replay: *FIXED_REPLAY.get_or_init(|| opt_flag("LARP_OPT_FIXED_REPLAY")),
             bind_plan: *BIND_PLAN.get_or_init(|| crate::perf_flags::env_default_on("LARP_BIND_PLAN", "reuse pipeline bind requirements")),
             carry_stream_isolate: *ISOLATE.get_or_init(|| opt_flag("LARP_CARRY_STREAM_ISOLATE")),
             transient_keep_on_stream: *KEEP_ON_STREAM.get_or_init(|| {
@@ -1228,6 +1267,41 @@ const INHERITED_TOPOLOGY: u8 = 1 << 5;
 /// (which [`State::dirty_targets`] says): its viewport, its scissor
 /// rectangle and its topology ([`State::pass_dirtied`]).
 const PASS_DIRTIES: u8 = INHERITED_VIEWPORTS | INHERITED_SCISSORS | INHERITED_TOPOLOGY;
+
+/// Single viewport/scissor are the common case. Never allocate or hash a
+/// variable-length array to skip one native call. Unknown values always replay.
+#[derive(Default)]
+struct ReplayFixed {
+    viewport: Option<D3D12_VIEWPORT>,
+    scissor: Option<RECT>,
+    blend: Option<[f32; 4]>,
+    stencil: Option<u32>,
+}
+
+impl ReplayFixed {
+    fn reset() -> Self {
+        Self { blend: Some([1.0; 4]), stencil: Some(0), ..Self::default() }
+    }
+
+    fn from_bound(s: &State) -> Self {
+        Self {
+            viewport: match s.viewports.as_slice() { [v] => Some(*v), _ => None },
+            scissor: match s.scissors.as_slice() { [r] if !s.quad_hidden => Some(*r), _ => None },
+            blend: s.blend,
+            stencil: s.stencil,
+        }
+    }
+
+    fn matches(&self, s: &State) -> u8 {
+        inherited_from(FixedSet {
+            viewports: self.viewport.is_some() && viewports_eq(self.viewport.as_slice(), &s.viewports),
+            scissors: self.scissor.is_some() && rects_eq(self.scissor.as_slice(), &s.scissors),
+            blend: self.blend.zip(s.blend).is_some_and(|(x, y)| f32_array_eq(&x, &y)),
+            stencil: self.stencil.is_some() && self.stencil == s.stencil,
+            ..FixedSet::default()
+        })
+    }
+}
 
 /// Which of the fixed-function state is set: by the title, or on a host list.
 #[derive(Clone, Copy, Default)]
@@ -7277,6 +7351,7 @@ impl State {
             topology_set,
             host_topology,
             pending_replay,
+            replay_fixed,
             dirty_targets,
             inherited,
             pass_dirtied,
@@ -7300,6 +7375,7 @@ impl State {
             views,
             raw_binding,
             host_pipeline,
+            bind_l1: _, // Entries are stamped with the unique host-list recording ID.
             host_roots,
             sent: _,
             host_heaps,
@@ -7394,6 +7470,7 @@ impl State {
         *topology_set = false;
         *host_topology = None;
         *pending_replay = true;
+        *replay_fixed = ReplayFixed::reset();
         *dirty_targets = false;
         *inherited = 0;
         *pass_dirtied = 0;
@@ -7539,6 +7616,11 @@ impl State {
     /// [`State::begin_segment`], of the state alone.
     fn begin_segment_state(&mut self, pipeline: This) {
         use crate::host::Reuse;
+        if self.flags.fixed_replay && !self.pending_replay {
+            // The previous recording reached a graphics bind. A segment that
+            // never drew only changed pending values, not the native list.
+            self.replay_fixed = ReplayFixed::from_bound(self);
+        }
         let State {
             pipeline: title_pipeline,
             heaps,
@@ -7557,6 +7639,7 @@ impl State {
             // The host list's: kept until the title sets another.
             host_topology,
             pending_replay,
+            replay_fixed: _,
             dirty_targets,
             inherited,
             pass_dirtied,
@@ -7581,6 +7664,7 @@ impl State {
             // What the host list has.
             raw_binding: _,
             host_pipeline: _,
+            bind_l1: _,
             host_roots: _,
             sent: _,
             host_heaps: _,
@@ -7768,7 +7852,11 @@ impl State {
         self.topology = topology;
         self.topology_set = true;
         if self.pending_replay {
-            self.host_topology = None;
+            // Only a carrier can still have a known topology. Reset, cuts
+            // and foreign passes invalidate it before any title setters.
+            if !self.flags.fixed_replay {
+                self.host_topology = None;
+            }
             return;
         }
         self.apply_topology(list);
@@ -8430,6 +8518,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.host_topology = None;
+        self.replay_fixed = ReplayFixed::default();
         self.pending_replay = true;
         // The replay sets the title's scissor rectangles.
         self.quad_hidden = false;
@@ -8459,16 +8548,17 @@ impl State {
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
         self.dirty_targets = false;
-        if !self.viewports.is_empty() {
+        let skip = if self.flags.fixed_replay { self.replay_fixed.matches(self) } else { 0 };
+        if !self.viewports.is_empty() && skip & INHERITED_VIEWPORTS == 0 {
             crate::draw::viewports(list, &self.viewports);
         }
-        if !self.scissors.is_empty() {
+        if !self.scissors.is_empty() && skip & INHERITED_SCISSORS == 0 {
             crate::draw::scissors(list, &self.scissors);
         }
-        if let Some(factor) = self.blend {
+        if let Some(factor) = self.blend && skip & INHERITED_BLEND == 0 {
             crate::draw::blend_factor(list, Some(&factor));
         }
-        if let Some(reference) = self.stencil {
+        if let Some(reference) = self.stencil && skip & INHERITED_STENCIL == 0 {
             crate::draw::stencil_ref(list, reference);
         }
         if let Some([min, max]) = self.depth_bounds {
@@ -9046,7 +9136,18 @@ impl State {
             once!("draw or dispatch dropped: a requested descriptor heap is unavailable");
             return false;
         }
-        let root = p.root.as_raw() as usize;
+        // Raw reflection variants select their own PSO and first-bind guard.
+        // Leave those, and the bind-plan control path, entirely uncached.
+        let cacheable = self.flags.pso_l1 && self.flags.bind_plan && p.raw.is_none();
+        // Adjacent draws with the same stock objects need neither set lookup.
+        let switching = self.host_pipeline != p.pso.as_raw() as usize
+            || self.host_roots[usize::from(compute)] != p.root.as_raw() as usize;
+        let hit = if cacheable && switching && self.kept_list == list_id {
+            self.bind_l1.get(list_id, p.bind_id)
+        } else {
+            None
+        };
+        let root = hit.map_or_else(|| p.root.as_raw() as usize, |plan| plan.root);
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
@@ -9065,7 +9166,9 @@ impl State {
                 self.kept_unk.clear();
             }
             // Root signatures shared by consecutive PSOs are already held.
-            self.keep_unk(list, root, p.root_unk.as_ref());
+            if hit.is_none() {
+                self.keep_unk(list, root, p.root_unk.as_ref());
+            }
         } else {
             self.sent.sync_epochs(compute, sent_epochs, p.static_data_params, p.rtas_params);
         }
@@ -9073,7 +9176,7 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         let token = if compute && crate::rrraw::recording() { self.raw_bind_token(p) } else { crate::rrraw::state::Token::STOCK };
         let (pso, first_bind) = p.bound_pso(token);
-        let pso_key = pso.as_raw() as usize;
+        let pso_key = hit.map_or_else(|| pso.as_raw() as usize, |plan| plan.pso);
         if self.host_pipeline != pso_key {
             if self.kept_list != list_id {
                 self.kept_list = list_id;
@@ -9084,7 +9187,8 @@ impl State {
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // not run on two threads at once (`FirstBind`, #2624).
             let set_pipeline = || {
-                first_bind.run(pso_key, || unsafe { l.SetPipelineState(pso) })
+                let bind = || unsafe { l.SetPipelineState(pso) };
+                if hit.is_some() { bind() } else { first_bind.run(pso_key, bind) }
             };
             if let Some(trace) = &p.bind_trace {
                 let (bind, elapsed_us) = if compute {
@@ -9109,7 +9213,7 @@ impl State {
                 set_pipeline();
             }
             self.host_pipeline = pso_key;
-            let first_use = self.noted_pipelines.insert(pso_key);
+            let first_use = hit.is_none() && self.noted_pipelines.insert(pso_key);
             if first_use {
                 list.used_pipeline(&p.name);
                 if crate::ledger::enabled() && !p.first_bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -9129,8 +9233,15 @@ impl State {
                     list.keep(pso);
                 }
             }
+            if cacheable && hit.is_none() {
+                self.bind_l1.insert(BoundPlan {
+                    list: list_id, id: p.bind_id, pso: pso_key, root, needs: p.bind_needs,
+                });
+            }
         }
-        let needs = if self.flags.bind_plan { p.bind_needs } else {
+        let needs = if self.flags.bind_plan {
+            hit.map_or_else(|| p.bind_needs, |plan| plan.needs)
+        } else {
             crate::pipeline::host::BindNeeds::for_stages(&p.stages)
         };
         let list_ctx = if needs.list_context {
@@ -20665,6 +20776,61 @@ mod tests {
         let mut slots = SingleSlots { heap: 4, remaining: 14..16 };
         assert_eq!(slots.take(5), None);
         assert_eq!(slots.take(4), None);
+    }
+
+    #[test]
+    fn bind_l1_requires_the_same_list_and_pipeline_generation() {
+        let mut cache = BindL1::default();
+        let a = BoundPlan {
+            id: 7, list: 9, pso: 11, root: 13,
+            needs: BindNeeds { list_context: true, srvs: false, epochs: true },
+        };
+        assert_eq!(cache.get(9, 7), None);
+        cache.insert(a);
+        assert_eq!(cache.get(9, 7), Some(a));
+        assert_eq!(cache.get(10, 7), None);
+        // Same driver pointers, different final stages, same direct-mapped slot.
+        let b = BoundPlan { id: 71, needs: BindNeeds::default(), ..a };
+        assert_eq!(cache.get(9, 71), None);
+        cache.insert(b);
+        assert_eq!(cache.get(9, 7), None);
+        assert_eq!(cache.get(9, 71), Some(b));
+        assert_eq!(cache.get(0, 0), None);
+    }
+
+    #[test]
+    fn fixed_replay_only_elides_known_native_values() {
+        let mut s = State::default();
+        s.flags.fixed_replay = true;
+        s.clear();
+        s.blend = Some([1.0; 4]);
+        s.stencil = Some(0);
+        let defaults = INHERITED_BLEND | INHERITED_STENCIL;
+        assert_eq!(s.replay_fixed.matches(&s), defaults);
+        let set = |s: &mut State| {
+            s.viewports = vec![D3D12_VIEWPORT { Width: 800.0, ..Default::default() }];
+            s.scissors = vec![RECT { right: 800, bottom: 600, ..Default::default() }];
+            s.blend = Some([0.0; 4]);
+            s.stencil = Some(7);
+        };
+        set(&mut s);
+        s.pending_replay = false;
+        s.begin_segment_state(std::ptr::null());
+        s.stencil = Some(3); // A skipped segment never sent this.
+        s.begin_segment_state(std::ptr::null());
+        set(&mut s);
+        let all = defaults | INHERITED_VIEWPORTS | INHERITED_SCISSORS;
+        assert_eq!(s.replay_fixed.matches(&s), all);
+        s.viewports[0].TopLeftX = -0.0;
+        s.blend = Some([-0.0; 4]);
+        assert_eq!(s.replay_fixed.matches(&s), INHERITED_STENCIL | INHERITED_SCISSORS);
+        s.quad_hidden = true;
+        assert_eq!(ReplayFixed::from_bound(&s).matches(&s) & INHERITED_SCISSORS, 0);
+        for foreign in [true, false] {
+            s.replay_fixed = ReplayFixed::from_bound(&s);
+            s.mark_replay_needed(foreign);
+            assert_eq!(s.replay_fixed.matches(&s), 0);
+        }
     }
 
     #[test]
