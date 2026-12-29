@@ -106,6 +106,15 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_XMEM_LAZY_COMMIT",
+    "LARP_OPT_COPY_SLAB_TRIM",
+    "LARP_OPT_SMART_MIP_STREAM",
+    "LARP_OPT_SUBRENDER_BALANCE",
+    "LARP_INLINE_COMPUTE_V2",
+    "LARP_INLINE_GRAPHICS_BIND",
+    "LARP_SUBRENDER_SKIP_YIELD",
+    "LARP_OPT_DYNAMIC_BLOCKS",
+    "LARP_LOG_HITCH_DETAIL",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -511,8 +520,42 @@ fn build_for_adapter(
         )
         .env(
             "LARP_PERF_OVERLAY",
-            if launch.perf_overlay { "1" } else { "0" },
+            if !launch.perf_overlay {
+                "0"
+            } else {
+                match launch.perf_overlay_mode.as_str() {
+                    "compact" => "compact",
+                    "simple" => "simple",
+                    _ => "1",
+                }
+            },
         );
+    if launch.lazy_commit {
+        child.env("LARP_XMEM_LAZY_COMMIT", "1");
+    }
+    if launch.copy_slab_trim {
+        child.env("LARP_OPT_COPY_SLAB_TRIM", "1");
+    }
+    if !launch.smart_mip_stream {
+        child.env("LARP_OPT_SMART_MIP_STREAM", "0");
+    }
+    if launch.subrender_balance {
+        child.env("LARP_OPT_SUBRENDER_BALANCE", "1");
+    }
+    if launch.inline_bind_v2 {
+        child
+            .env("LARP_INLINE_COMPUTE_V2", "1")
+            .env("LARP_INLINE_GRAPHICS_BIND", "1");
+    }
+    if launch.skip_task_yield {
+        child.env("LARP_SUBRENDER_SKIP_YIELD", "1");
+    }
+    if launch.dynamic_blocks {
+        child.env("LARP_OPT_DYNAMIC_BLOCKS", "1");
+    }
+    if launch.hitch_detail {
+        child.env("LARP_LOG_HITCH_DETAIL", "1");
+    }
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
     }

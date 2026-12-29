@@ -6,6 +6,7 @@ mod budget;
 mod config;
 mod cpu;
 mod diagnostics;
+mod doctor;
 mod first_run;
 mod hardware;
 mod instance;
@@ -1028,6 +1029,31 @@ fn startup_failure(app: &AppHandle, error: anyhow::Error) {
 }
 
 #[tauri::command]
+async fn analyze_last_session(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Result<doctor::SessionReport, String> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || doctor::analyze_logs_dir(&base.join("logs"), &config))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn reset_shader_cache(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Result<doctor::ShaderCacheResetResult, String> {
+    if state.runner.busy() {
+        return Err("Stop the game before resetting the shader cache.".into());
+    }
+    async_runtime::spawn_blocking(move || doctor::reset_shader_cache_with_backup(&config))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
 fn finish_close(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Launcher>,
@@ -1140,6 +1166,8 @@ fn main() {
             stop_benchmark,
             save_benchmark_report,
             diagnostics::build_diagnostics,
+            analyze_last_session,
+            reset_shader_cache,
             runtime_status,
             fsr_versions,
             runtimes::open_runtime_folder,

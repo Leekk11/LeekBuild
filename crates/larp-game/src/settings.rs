@@ -133,8 +133,13 @@ pub enum Target {
     PanelScale,
     /// Host virtual key for cycling the performance overlay. Zero disables it.
     PanelKey,
+    /// Performance overlay display mode (`larp_gpu::overlay::perf::Size`):
+    /// 0 off, 1 simple, 2 full, 3 compact.
+    PanelMode,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
+    /// Live override of smart mip streaming (`LARP_OPT_SMART_MIP_STREAM`).
+    SmartMipStream,
     /// When the performance advisor shows alerts or its limiter bar
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
@@ -192,7 +197,9 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
+            Target::SmartMipStream => Some("launcher"),
             Target::PanelKey => Some("f9"),
+            Target::PanelMode => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
             Target::ColorFilter => Some("0%"),
             Target::StickCurve(_) => Some("linear"),
@@ -246,7 +253,9 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::RainFix
+            | Target::SmartMipStream
             | Target::PanelKey
+            | Target::PanelMode
             | Target::PerfAlerts
             | Target::StickSensitivity(_)
             | Target::StickCurve(_) => false,
@@ -1268,6 +1277,31 @@ pub const SETTINGS: &[Setting] = &[
         about: "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.",
         target: Target::RainFix,
         choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "smart_mip_stream",
+        page: Page::Picture,
+        label: "Smart mip streaming (F10)",
+        about: "Default follows the launcher (on). Boosts texture mip intake up to 1.5x while moving and backs off under DirectStorage or memory pressure.",
+        target: Target::SmartMipStream,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "panel_mode",
+        page: Page::Picture,
+        label: "Performance overlay mode",
+        about: "Switch the F9 performance HUD between Off, Simple, Full and Compact (streamer FPS + 1% low + bottleneck badge).",
+        target: Target::PanelMode,
+        choices: &[
+            c("off", 0.0),
+            c("simple", 1.0),
+            c("full", 2.0),
+            c("compact", 3.0),
+        ],
         when: When::Now,
         env: None,
     },

@@ -405,6 +405,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NeuralRenderingPreset
         | Target::RawReflections
         | Target::RainFix
+        | Target::SmartMipStream
+        | Target::PanelMode
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
         | Target::PerfAlerts => None,
@@ -522,6 +524,18 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::ColorFilter => larp_gpu::color_filter::ask(value),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
+        Target::SmartMipStream => larp_gpu::frame::mip_limits::set_smart_override(value.map(|v| v != 0.0)),
+        Target::PanelMode => {
+            if let Some(v) = value {
+                let mode = match v.round() as u32 {
+                    1 => larp_gpu::overlay::perf::Size::Simple,
+                    2 => larp_gpu::overlay::perf::Size::Full,
+                    3 => larp_gpu::overlay::perf::Size::Compact,
+                    _ => larp_gpu::overlay::perf::Size::Off,
+                };
+                larp_gpu::overlay::perf::set_mode(mode);
+            }
+        }
         Target::PanelKey | Target::PanelScale => panels::apply(def, value),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
@@ -551,6 +565,8 @@ fn ours_status(def: &Setting) -> String {
             "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()
         }
         Target::RainFix => String::new(),
+        Target::SmartMipStream => larp_gpu::frame::mip_limits::smart_status(),
+        Target::PanelMode => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
@@ -1040,7 +1056,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelKey
+            | Target::PanelMode
             | Target::RainFix
+            | Target::SmartMipStream
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::PerfAlerts => None,
@@ -1101,7 +1119,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelKey
+            | Target::PanelMode
             | Target::RainFix
+            | Target::SmartMipStream
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::PerfAlerts => {}

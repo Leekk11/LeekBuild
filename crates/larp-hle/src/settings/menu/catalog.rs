@@ -245,6 +245,8 @@ options! {
         "heat_haze" => row("Heat haze", "Shimmer above hot roads and engines."),
         "rain_fix" => row("Rain fix",
             "Brings back missing rain in free roam. Missions and cutscenes keep their own rain."),
+        "smart_mip_stream" => row("Smart mip streaming",
+            "Boosts texture mip intake up to 1.5x while driving and backs off under DirectStorage or memory pressure."),
     }
     EXPERIMENTAL("Experimental") {
         "neural_rendering" => row("Neural Rendering",
@@ -306,10 +308,12 @@ options! {
             .slider().when(|v| v("first_person") > 0.0),
     }
     OVERLAYS("Overlays") {
+        "panel_mode" => row("Performance overlay mode",
+            "Switch the F9 overlay between Off, Simple, Full and Compact (streamer FPS + 1% low + bottleneck)."),
         "panel_scale" => row("Performance overlay size",
             "Size of the performance overlay. Large sizes shrink to fit your screen.").slider(),
         "panel_key" => row("Performance overlay key",
-            "Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut."),
+            "Cycle the performance overlay between Off, Simple, Full and Compact. Choose Off to disable the shortcut."),
         "panel_position" => row("Performance overlay position",
             "Choose which corner of the screen shows the performance overlay."),
         "menu_scale" => row("Settings menu size",

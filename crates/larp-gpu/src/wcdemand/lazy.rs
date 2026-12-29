@@ -367,9 +367,17 @@ pub unsafe fn virtual_free(at: usize, size: usize, kind: u32) -> i32 {
     free()
 }
 
-pub(crate) fn summary() {
+/// Return reserved, committed and saved bytes for the registered coherent heaps.
+/// The values are sampled together so the card-memory summary can publish one
+/// consistent set of gauges without a second walk over the heaps.
+#[inline]
+fn saved_commit(reserved: u64, committed: u64) -> u64 {
+    reserved.saturating_sub(committed)
+}
+
+pub(crate) fn summary() -> (u64, u64, u64) {
     if !enabled() {
-        return;
+        return (0, 0, 0);
     }
     let mut reserved = 0;
     let mut committed = 0;
@@ -397,8 +405,9 @@ pub(crate) fn summary() {
             }
         });
     }
-    tracing::info!(lazy_reserved_mib = reserved >> 20, lazy_committed_mib = committed as f64 / 1048576.0,
-        "xmem: coherent heaps");
+    let r = reserved as u64;
+    let c = committed as u64;
+    (r, c, saved_commit(r, c))
 }
 
 #[cfg(test)]
@@ -415,6 +424,12 @@ mod tests {
         assert!(!eligible(64 << 20, 0x2000_1000, 0x183, 0x22004));
         assert!(!eligible(64 << 20, 0x2000_3000, 0x184, 0x22004));
         assert!(!eligible(64 << 20, 0x2000_3000, 0x183, 0x04));
+    }
+
+    #[test]
+    fn saved_commit_is_saturating() {
+        assert_eq!(saved_commit(128 << 20, 64 << 20), 64 << 20);
+        assert_eq!(saved_commit(64 << 20, 128 << 20), 0);
     }
 
     #[test]

@@ -31,6 +31,8 @@ use crate::shadow::UploadUnavailable;
 use crate::tablefill::Described;
 
 mod inline_bind;
+mod host_views;
+use host_views::{HostViewKey, HostViews};
 mod water;
 
 /// A missing copy may have a defined fallback. A refused upload must
@@ -404,35 +406,6 @@ pub(crate) fn srv_line(frames: f64) {
         n(SRV_REPEATS_PREV),
         if host_view_cache_enabled() { "on" } else { "off" },
     );
-}
-
-/// What a view made at a slot of a host list's own points at, on the host.
-/// A descriptor is a function of that alone, so a slot that shows it serves
-/// every later entry that resolves to the same thing, for as long as the
-/// host list keeps its slots: whatever the title wrote, moved or let go in
-/// between. The epochs of the title's side decide which host buffer and
-/// offset a record means now. They do not decide what a slot shows.
-///
-/// `resource` is what the list holds for the view until it has run
-/// ([`State::held`]), so nothing else is at that address while an entry
-/// stands: the slice's allocation for a view into a slab the CPU maps (many
-/// slices share one buffer), else the resource.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum HostViewKey {
-    /// A raw view of `len` bytes from `offset`, and whether its CPU shadow
-    /// was written with it (a slot made for a direct bind alone has none).
-    Raw { heap: usize, resource: usize, offset: u64, len: u64, write_shadow: bool },
-    /// A shader view of a host texture, as the title describes it (none:
-    /// the texture's own description).
-    View { heap: usize, resource: usize, desc: Option<[u32; 10]> },
-}
-
-impl HostViewKey {
-    fn heap(&self) -> usize {
-        match *self {
-            HostViewKey::Raw { heap, .. } | HostViewKey::View { heap, .. } => heap,
-        }
-    }
 }
 
 /// A slot of a host list's own for a raw view, and what became of the view
@@ -973,6 +946,7 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    dynamic_owners: DynamicOwners,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -1107,7 +1081,7 @@ pub(crate) struct State {
     /// kept until the list gives its slots back, as `byte_views` is, and
     /// across every epoch of the title's side. With the cache off and the
     /// card's time asked for, only what was shown, to count repeats.
-    host_views: crate::host::FastMap<HostViewKey, u32>,
+    host_views: HostViews,
     /// `(HostList::id, refresh_epoch, stage::buffer_seq, objects_emptied)` for which
     /// `srv_gpu_cache` holds resolved 16-byte-aligned `(gpu_va, bias)` pairs for
     /// promoted static constant-offset table buffer SRVs keyed by `(i, generation, max_bytes)`.
@@ -1174,6 +1148,7 @@ struct DrawFlags {
     promoted_stage_cache: bool,
     bundle_record_cache: bool,
     bundle_runs: bool,
+    dynamic_blocks: bool,
     bundle_subranges: bool,
     array_views: bool,
     transient_mode: TransientMode,
@@ -1212,6 +1187,7 @@ impl Default for DrawFlags {
             promoted_stage_cache: promoted_stage_cache_enabled(),
             bundle_record_cache: bundle_record_cache_enabled(),
             bundle_runs: *RUNS.get_or_init(|| opt_flag("LARP_BUNDLE_RUNS")),
+            dynamic_blocks: dynamic_blocks(),
             bundle_subranges: *SUBRANGES.get_or_init(|| opt_flag("LARP_BUNDLE_SUBRANGES")),
             array_views: *ARRAYS.get_or_init(|| opt_flag("LARP_ARRAY_VIEWS")),
             transient_mode: transient_mode(),
@@ -2778,7 +2754,14 @@ struct PromotedStageEpoch {
 }
 
 impl PromotedStageEpoch {
-    fn matches_inputs(self, state: &State, scope: Self, has_list_ctx: bool) -> bool {
+    fn matches_inputs(self, state: &State, mut scope: Self, has_list_ctx: bool) -> bool {
+        // ResolveOnce samples the title wrapper. Only a stage with list
+        // tables uses the pinned host identity. Compare against the latest
+        // owner of that wrapper, never an old grant at the same address.
+        if has_list_ctx && state.flags.dynamic_blocks {
+            let Some(host) = state.dynamic_owners.latest(scope.heap_key) else { return false };
+            scope.heap_key = Arc::as_ptr(host) as usize;
+        }
         // The cache counts clears of Seen's object bits. ResolveOnce watches
         // actual write-lock openings, and tracks Live even without list tables.
         let expected = Self { objects_emptied: state.seen.opened, live_serial: state.live.serial(), ..self };
@@ -3823,6 +3806,150 @@ impl UploadBlock {
 #[cfg(feature = "diagnostics")]
 static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+// Opt-in grants use the pinned host address for both cursor and release.
+// A title wrapper can die before the recording is retired, and a new heap
+// can have the same wrapper address. Never keep title storage alive here.
+#[derive(Default)]
+struct DynamicOwners(Vec<(usize, Arc<crate::descriptor::host::HostHeap>)>);
+
+impl DynamicOwners {
+    fn key(&mut self, heap: &crate::descriptor::Heap, blocks: bool) -> usize {
+        let wrapper = std::ptr::from_ref(heap) as usize;
+        if !blocks {
+            return wrapper;
+        }
+        let owner = heap.published_host().expect("resolved view heap");
+        if !self.0.iter().rev().any(|(_, h)| Arc::ptr_eq(h, owner)) {
+            self.0.push((wrapper, owner.clone()));
+        }
+        Arc::as_ptr(owner) as usize
+    }
+
+    fn latest(&self, wrapper: usize) -> Option<&Arc<crate::descriptor::host::HostHeap>> {
+        self.0.iter().rev().find(|(w, _)| *w == wrapper).map(|(_, owner)| owner)
+    }
+
+    fn replaced(&self, heap: &crate::descriptor::Heap) -> bool {
+        // A pipeline without list tables may have bound a heap without
+        // taking a grant. Rebind when we cannot prove it's the same one.
+        self.latest(std::ptr::from_ref(heap) as usize).is_none_or(|old| {
+            heap.published_host().is_none_or(|new| !Arc::ptr_eq(old, new))
+        })
+    }
+
+    fn release(&self, ranges: &[(usize, u32, u32)]) {
+        if self.0.is_empty() {
+            crate::descriptor::release_dynamic_batch(ranges);
+            return;
+        }
+        for group in ranges.chunk_by(|a, b| a.0 == b.0) {
+            let key = group[0].0;
+            let (_, owner) = self.0.iter().find(|(_, h)| Arc::as_ptr(h) as usize == key)
+                .expect("grant belongs to this recording");
+            owner.release_batch(group);
+        }
+    }
+}
+
+fn dynamic_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_OPT_DYNAMIC_BLOCKS").is_ok_and(|v| v.trim() == "1"))
+}
+
+// A recording owns every grant, including unused tails.
+// Lists can migrate and outlive TLS. Grow only after two refills on this heap.
+fn busy_list(heap: usize, grants: &[(usize, u32, u32)]) -> bool {
+    dynamic_blocks() && matches!(grants, [.., (a, _, _), (b, _, _)] if *a == heap && *b == heap)
+}
+
+#[test]
+fn v10_dynamic_blocks_require_two_grants_on_one_heap() {
+    assert!(!busy_list(7, &[]));
+    assert!(!busy_list(7, &[(7, 0, 16)]));
+    assert!(!busy_list(7, &[(8, 0, 16), (7, 16, 16)]));
+    assert_eq!(busy_list(7, &[(7, 0, 16), (7, 16, 16)]),
+        std::env::var("LARP_OPT_DYNAMIC_BLOCKS").is_ok_and(|v| v.trim() == "1"));
+}
+
+#[cfg(test)]
+pub(crate) fn warp_list_grants(host: &crate::descriptor::host::HostHeap) -> Vec<Vec<(usize, u32, u32)>> {
+    let start = std::sync::Barrier::new(6);
+    let heap = std::ptr::from_ref(host) as usize;
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..6).map(|_| s.spawn(|| {
+            let mut grants = Vec::new();
+            let mut singles = SingleSlots::default();
+            let mut bundles = SingleSlots::default();
+            start.wait();
+            for _ in 0..4096 {
+                take_single_slot(&mut singles, &mut bundles, &mut grants, heap, host).unwrap();
+            }
+            assert_eq!(grants.len(), if busy_list(heap, &grants) { 18 } else { 256 });
+            grants
+        })).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn warp_dynamic_replacement(wrapper: &mut crate::descriptor::Heap) {
+    if !dynamic_blocks() { return; }
+    let mut state = State::default();
+    let addr = std::ptr::from_ref(wrapper) as usize;
+    // Start both heaps at the same cursor. The contention test has
+    // released every range but advanced the original heap's cursor.
+    *wrapper = *crate::descriptor::test_view_heap();
+    wrapper.host().unwrap();
+    let old = wrapper.published_host().unwrap();
+    let weak = Arc::downgrade(old);
+    let handle = std::ptr::from_ref(wrapper).cast();
+    state.host_heaps[0] = addr;
+    state.set_heaps(&[handle]);
+    assert_eq!(state.host_heaps, [0; 2]);
+    let key = state.dynamic_owners.key(wrapper, true);
+    state.host_heaps[0] = addr;
+    state.set_heaps(&[handle]);
+    assert_eq!(state.host_heaps[0], addr);
+    let inputs = PromotedStageEpoch {
+        heap_key: addr, objects_emptied: state.seen.opened, live_serial: state.live.serial(),
+        ..Default::default()
+    };
+    let pinned = PromotedStageEpoch { heap_key: key, ..inputs };
+    assert!(pinned.matches_inputs(&state, inputs, true));
+    assert!(inputs.matches_inputs(&state, inputs, false));
+    for _ in 0..48 {
+        state.single(key, old).unwrap();
+    }
+    assert_eq!(state.singles.remaining.len(), 240);
+    let stale = state.singles.remaining.start;
+
+    // Drop the title wrapper, then put another at exactly the same address.
+    *wrapper = *crate::descriptor::test_view_heap();
+    assert!(weak.upgrade().is_some());
+    state.set_heaps(&[std::ptr::from_ref(wrapper).cast()]);
+    assert_eq!(state.host_heaps, [0; 2]);
+    let new = wrapper.host().unwrap();
+    let replacement = state.dynamic_owners.key(wrapper, true);
+    assert_ne!(key, replacement);
+    assert!(!pinned.matches_inputs(&state, inputs, true));
+    assert!(PromotedStageEpoch { heap_key: replacement, ..inputs }.matches_inputs(&state, inputs, true));
+    // Another list owns the indices covered by the old grant. Neither
+    // tail consumption nor retirement may touch that list's resources.
+    let other = new.dynamic(512).unwrap();
+    assert!((other..other + 512).contains(&stale));
+    assert!(new.raw_at(stale, new.strides_buffer().unwrap(), 0, 16));
+    let fresh = state.single(replacement, new).unwrap();
+    assert!(fresh >= other + 512);
+    assert!(new.raw_at(fresh, new.strides_buffer().unwrap(), 16, 16));
+    state.tables_done();
+    assert!(weak.upgrade().is_none());
+    assert!(new.keeps(stale));
+    assert!(!new.keeps(fresh));
+    new.release(other, 512);
+    assert!(!new.keeps(stale));
+    eprintln!("V10 WARP heap replacement kept the other recording intact");
+}
+
 fn take_single_slot(
     singles: &mut SingleSlots,
     bundle_slots: &mut SingleSlots,
@@ -3836,7 +3963,7 @@ fn take_single_slot(
     if let Some(index) = bundle_slots.run(heap_key, 1) {
         return Some(index);
     }
-    let (first, n) = host.dynamic_batch(1, SINGLES_AT_ONCE)?;
+    let (first, n) = host.dynamic_batch(1, SINGLES_AT_ONCE, busy_list(heap_key, dynamic))?;
     dynamic.push((heap_key, first, n));
     #[cfg(feature = "diagnostics")]
     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
@@ -3844,9 +3971,45 @@ fn take_single_slot(
     Some(first)
 }
 
+#[cfg(test)]
+pub(crate) fn check_warp_v11_typed(this: This) {
+    let heap = crate::descriptor::test_view_heap();
+    let host = heap.host().unwrap();
+    let mut state = State::default();
+    state.flags.host_view_cache = true;
+    let key = state.dynamic_owners.key(&heap, state.flags.dynamic_blocks);
+    let view = View::Shader(this as usize, None);
+    let typed = state.typed_view_key(key, &view).unwrap();
+    assert_eq!(matches!(typed.1, std::borrow::Cow::Borrowed(_)), crate::resource::resource_borrow());
+    let shown = typed.0;
+    drop(typed);
+    let first = state.held_view(key, host, &view).unwrap().unwrap();
+    let holds = state.held.len();
+    let grants = state.dynamic.clone();
+    for _ in 0..16_384 {
+        assert_eq!(state.held_view(key, host, &view).unwrap(), Some(first));
+    }
+    assert_eq!(state.held.len(), holds);
+    assert_eq!(state.dynamic, grants);
+    assert_ne!(host.slot_shape(first), 0);
+    let other = HostViewKey::View { heap: key, resource: 0x1234, desc: Some([0; 10]) };
+    assert!(state.try_table_slots(|s| {
+        let slot = s.single(key, host)?;
+        s.made_view(other, slot);
+        assert_eq!(s.reused_view(&other), Some(slot));
+        None
+    }).is_none());
+    assert_eq!(state.reused_view(&other), None);
+    assert_eq!(state.reused_view(&shown), Some(first));
+    state.tables_done();
+    assert_eq!(state.reused_view(&shown), None);
+    assert!(state.dynamic.is_empty());
+    eprintln!("V11 WARP typed SRV: native creation, 16384 reuse hits, rollback and slot return passed");
+}
+
 impl Drop for State {
     fn drop(&mut self) {
-        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic_owners.release(&self.dynamic);
     }
 }
 
@@ -3884,7 +4047,7 @@ impl State {
         self.carried_inputs.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.dynamic_owners.0.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -3892,7 +4055,11 @@ impl State {
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
         let mut taken = std::mem::take(&mut self.dynamic);
-        crate::descriptor::release_dynamic_batch(&taken);
+        self.dynamic_owners.release(&taken);
+        if !self.dynamic_owners.0.is_empty() {
+            self.last_staged_heap = (0, None);
+            self.dynamic_owners.0.clear();
+        }
         taken.clear();
         self.dynamic = taken;
         self.held.clear();
@@ -7387,6 +7554,7 @@ impl State {
             host_heaps,
             heap_tables,
             dynamic,
+            dynamic_owners,
             held,
             held_raw_bufs,
             raw_list,
@@ -7460,7 +7628,8 @@ impl State {
             indirect_args_pin,
             indirect_count_pin,
         } = self;
-        crate::descriptor::release_dynamic_batch(dynamic);
+        dynamic_owners.release(dynamic);
+        dynamic_owners.0.reuse();
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -7679,6 +7848,7 @@ impl State {
             heap_tables: _,
             // Held for the list's commands until it has run.
             dynamic: _,
+            dynamic_owners: _,
             held: _,
             held_raw_bufs: _,
             raw_list: _,
@@ -8066,7 +8236,13 @@ impl State {
         self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
-                let samplers = crate::descriptor::heap(h).samplers();
+                let heap = crate::descriptor::heap(h);
+                let samplers = heap.samplers();
+                if self.flags.dynamic_blocks && !samplers && self.host_heaps[0] == h as usize
+                    && self.dynamic_owners.replaced(heap)
+                {
+                    self.host_heaps = [0; 2];
+                }
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
@@ -9277,7 +9453,7 @@ impl State {
                 h => {
                     let heap = crate::descriptor::heap(h as This);
                     heap.host().map(|host| {
-                        let heap_key = std::ptr::from_ref(heap) as usize;
+                        let heap_key = self.dynamic_owners.key(heap, self.flags.dynamic_blocks);
                         let staged_here = if self.last_staged_heap.0 == heap_key {
                             self.last_staged_heap.1
                         } else {
@@ -10144,7 +10320,7 @@ impl State {
             once!("draw: dropped, a root UAV without a bound view heap");
             return false;
         };
-        let heap_key = std::ptr::from_ref(heap) as usize;
+        let heap_key = self.dynamic_owners.key(heap, self.flags.dynamic_blocks);
         let Some((index, shadow)) = root_uav_slot(
             &mut self.root_uav_slots,
             heap_key,
@@ -10387,12 +10563,23 @@ impl State {
         // its slots at the next pass.
         let seq = crate::descriptor::stage::seq();
         let ended = crate::descriptor::ended_count();
-        let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
-        let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let mut slots = host.buffer_changes();
+        let union = crate::descriptor::host::heap_slot_union();
+        // An initial pass has no watches or entries to query. A history
+        // gap requires full coverage regardless of the other journal.
+        let changes = if union && picks.passes == 0 {
+            None
+        } else {
+            crate::descriptor::stage::changes_in(picks.seq, seq)
+        };
+        let entries = if union && changes.is_none() {
+            None
+        } else {
+            crate::descriptor::ended_in(picks.ended, ended)
+        };
         let mut why = [0u64; 5];
-        let all = match (picks.passes, changes, entries) {
+        let (slots, all) = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
+                let mut slots = host.buffer_changes();
                 let written = slots.len();
                 for entry in entries {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
@@ -10405,16 +10592,17 @@ impl State {
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
-                false
+                // The change bitmap drains in increasing, unique order.
+                if !union || slots.len() != written {
+                    slots.sort_unstable();
+                    slots.dedup();
+                }
+                (slots, false)
             }
-            _ => {
-                slots.extend(host.buffer_slots());
-                slots.extend(picks.slots.keys().copied());
-                true
-            }
+            _ => (host.full_pass_slots(picks.slots.keys().copied()), true),
         };
-        slots.sort_unstable();
-        slots.dedup();
+        #[cfg(feature = "diagnostics")]
+        let mut slots = slots;
         if all {
             why[3] = slots.len() as u64;
         }
@@ -12143,11 +12331,11 @@ impl State {
     /// The slot of the host list's own that shows `key`, if one was made
     /// and the list still has it ([`HostViewKey`]). Never with the cache off.
     #[inline]
-    fn reused_view(&self, key: &HostViewKey) -> Option<u32> {
+    fn reused_view(&mut self, key: &HostViewKey) -> Option<u32> {
         if !self.flags.host_view_cache {
             return None;
         }
-        let slot = *self.host_views.get(key)?;
+        let slot = self.host_views.slot(key)?;
         count_srv(SRV_REUSED);
         Some(slot)
     }
@@ -12293,14 +12481,20 @@ impl State {
     /// cache off it is asked only for the count of repeats, where the
     /// card's time is asked for: the lookup is one more than before.
     #[inline]
-    fn typed_view_key(&self, heap_key: usize, view: &View) -> Option<(HostViewKey, ID3D12Resource)> {
+    fn typed_view_key<'a>(&self, heap_key: usize, view: &View) -> Option<(HostViewKey, std::borrow::Cow<'a, ID3D12Resource>)> {
         if !(self.flags.host_view_cache || crate::cardzones::times()) {
             return None;
         }
         let View::Shader(resource, desc) = view else { return None };
-        let copy = crate::resource::host_copy(*resource as This)?;
-        let key = HostViewKey::View { heap: heap_key, resource: copy.texture.as_raw() as usize, desc: *desc };
-        Some((key, copy.texture.clone()))
+        // A hit needs only identity. Retain COM ownership only on the miss
+        // that publishes a descriptor. Title/list ownership spans this call.
+        let texture = if crate::resource::resource_borrow() {
+            std::borrow::Cow::Borrowed(crate::resource::host_resource(*resource as This)?)
+        } else {
+            std::borrow::Cow::Owned(crate::resource::host_copy(*resource as This)?.texture.clone())
+        };
+        let key = HostViewKey::View { heap: heap_key, resource: texture.as_raw() as usize, desc: *desc };
+        Some((key, texture))
     }
 
     /// `slot` was made for a view whose key was `key` before it was made
@@ -12310,13 +12504,13 @@ impl State {
     /// the list beside the one the view was made of: the address in the key
     /// is then that texture's for as long as the entry stands.
     #[inline]
-    fn made_typed_view(&mut self, key: Option<(HostViewKey, ID3D12Resource)>, kind: HeldViewKind, slot: u32) {
+    fn made_typed_view(&mut self, key: Option<(HostViewKey, std::borrow::Cow<'_, ID3D12Resource>)>, kind: HeldViewKind, slot: u32) {
         if let Some((key, texture)) = key
             && kind == HeldViewKind::Made
         {
             // (Counted alone, nothing is found by the key: nothing to hold.)
             if self.flags.host_view_cache {
-                self.held.push(HeldResource(KeptResource::plain(texture)));
+                self.held.push(HeldResource(KeptResource::plain(texture.into_owned())));
             }
             self.made_view(key, slot);
         }
@@ -13034,7 +13228,7 @@ impl State {
         {
             return Some(first);
         }
-        let (first, taken) = host.dynamic_batch(n, BUNDLE_SLOTS_AT_ONCE)?;
+        let (first, taken) = host.dynamic_batch(n, BUNDLE_SLOTS_AT_ONCE, busy_list(heap_key, &self.dynamic))?;
         self.hold_bundle_batch(heap_key, first, n, taken);
         Some(first)
     }
@@ -15751,12 +15945,12 @@ impl State {
         self.held.truncate(held);
         if dynamic < self.dynamic.len() {
             let taken = self.dynamic.split_off(dynamic);
-            crate::descriptor::release_dynamic_batch(&taken);
+            self.dynamic_owners.release(&taken);
         }
     }
 
     /// A single dynamic slot of the view heap `heap_key`
-    /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
+    /// for this list, normally [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         take_single_slot(&mut self.singles, &mut self.bundle_slots, &mut self.dynamic, heap_key, host)

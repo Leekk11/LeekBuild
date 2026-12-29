@@ -529,6 +529,31 @@ fn budget_gate_enabled() -> bool {
     })
 }
 
+/// Opt-in aggressive reclamation for empty and cold copy slabs. The normal
+/// sweep keeps the conservative pressure-based windows from earlier builds.
+fn trim_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_OPT_COPY_SLAB_TRIM").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "perf: aggressively trim cold copy slabs (LARP_OPT_COPY_SLAB_TRIM)");
+        on
+    })
+}
+
+fn sweep_window(over_budget: bool, tight_budget: bool, low_ram: bool, aggressive: bool) -> (u64, u64) {
+    if aggressive {
+        (1_000, 30)
+    } else if over_budget {
+        (2_000, 60)
+    } else if tight_budget {
+        (10_000, 300)
+    } else if low_ram {
+        (15_000, 450)
+    } else {
+        (30_000, 900)
+    }
+}
+
 fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> Vec<Now<H>> {
     let mut gone = Vec::new();
     let Ok(mut locked) = slabs.try_lock() else { return gone };
@@ -547,15 +572,12 @@ pub(crate) fn sweep() {
         return;
     }
     let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
-    let (ms, frames) = if f.used > f.target() {
-        (2_000, 60)
-    } else if crate::cardmem::tight_budget() {
-        (10_000, 300)
-    } else if crate::heaps::low_ram() {
-        (15_000, 450)
-    } else {
-        (30_000, 900)
-    };
+    let (ms, frames) = sweep_window(
+        f.used > f.target(),
+        crate::cardmem::tight_budget(),
+        crate::heaps::low_ram(),
+        trim_enabled(),
+    );
     let idle = |stamp| crate::host::long_ago(stamp, ms, frames);
     if reuse_enabled() {
         // Only empty heaps cross threads. Slot returns stay synchronous,
@@ -593,6 +615,7 @@ pub(crate) fn log_mode() {
     reuse_enabled();
     bins_enabled();
     budget_gate_enabled();
+    trim_enabled();
 }
 
 fn local_place(size: u64, kind: Kind) -> Option<(ID3D12Heap, u64, Placed)> {
@@ -730,6 +753,13 @@ fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_slab_trim_window_is_aggressive_only_when_requested() {
+        assert_eq!(sweep_window(true, true, true, false), (2_000, 60));
+        assert_eq!(sweep_window(false, false, false, false), (30_000, 900));
+        assert_eq!(sweep_window(false, false, false, true), (1_000, 30));
+    }
 
     fn legacy<H: Clone>(
         slabs: &Mutex<Slabs<H>>, size: u64, enabled: bool, make: impl FnOnce() -> Option<H>,

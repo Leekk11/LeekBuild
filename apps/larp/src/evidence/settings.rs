@@ -173,9 +173,11 @@ impl Settings {
                 Target::StickSensitivity(_)
                     | Target::StickCurve(_)
                     | Target::PanelKey
+                    | Target::PanelMode
                     | Target::PanelScale
                     | Target::PerfAlerts
                     | Target::RainFix
+                    | Target::SmartMipStream
                     | Target::RawReflections
             ) {
                 continue;

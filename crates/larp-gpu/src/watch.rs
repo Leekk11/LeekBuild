@@ -575,11 +575,21 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 // Physical views fall back to guarded reads. Filter them before allocating
 // page intervals, retaining duplicates for the batch and retry logic.
+#[cfg(test)]
 fn watchable_pages(
     ranges: &[(usize, usize)],
-    mut is_view: impl FnMut(usize) -> bool,
+    is_view: impl FnMut(usize) -> bool,
 ) -> Vec<(usize, usize)> {
     let mut pieces = Vec::new();
+    append_watchable(ranges, is_view, |p| pieces.push(p));
+    pieces
+}
+
+fn append_watchable(
+    ranges: &[(usize, usize)],
+    mut is_view: impl FnMut(usize) -> bool,
+    mut emit: impl FnMut((usize, usize)),
+) {
     for &(start, end) in ranges {
         if start >= end {
             continue;
@@ -588,14 +598,78 @@ fn watchable_pages(
         if is_view(first * PAGE) {
             crate::vmcalls::spared();
         } else {
-            pieces.push((first, end.div_ceil(PAGE)));
+            emit((first, end.div_ceil(PAGE)));
         }
     }
-    pieces
+}
+
+fn watch_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_WATCH_BATCH"))
+}
+
+thread_local! {
+    static WATCH_PIECES: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+// Keep only empty storage. A retry after landing writes always filters
+// again, including duplicates. Never hold GUARDS across sorting or a reset.
+fn with_watch_pieces<R>(batch: bool, f: impl FnOnce(&mut Vec<(usize, usize)>) -> R) -> R {
+    if !batch {
+        return f(&mut Vec::new());
+    }
+    let mut pieces = WATCH_PIECES.try_with(std::cell::Cell::take).unwrap_or_default();
+    let result = f(&mut pieces);
+    if pieces.capacity() <= 16_384 {
+        pieces.clear();
+        let _ = WATCH_PIECES.try_with(|cell| cell.set(pieces));
+    }
+    result
+}
+
+fn filter_watch_pages(
+    pieces: &mut Vec<(usize, usize)>,
+    ranges: &[(usize, usize)],
+    batch: bool,
+    light: bool,
+    mut read: impl FnMut() -> std::sync::RwLockReadGuard<'static, Guards>,
+) {
+    let published = |block| light && PUBLISHED.all(block, block + 1);
+    if !batch {
+        append_watchable(ranges, |at| {
+            let block = at / BLOCK;
+            published(block) || known_under(&read(), block)
+        }, |p| pieces.push(p));
+        return;
+    }
+    // Limit writer delay. Published-only chunks still need no lock at all.
+    // On cold growth use stack storage until GUARDS has been released.
+    for chunk in ranges.chunks(64) {
+        let mut guard = None;
+        let known = |at| {
+            let block = at / BLOCK;
+            published(block) || known_under(guard.get_or_insert_with(&mut read), block)
+        };
+        if pieces.capacity() - pieces.len() >= chunk.len() {
+            append_watchable(chunk, known, |p| pieces.push(p));
+        } else {
+            let mut local = smallvec::SmallVec::<[(usize, usize); 64]>::new();
+            append_watchable(chunk, known, |p| local.push(p));
+            drop(guard);
+            pieces.extend_from_slice(&local);
+        }
+    }
 }
 
 fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
-    let mut pieces = watchable_pages(ranges, known_view);
+    let batch = watch_batch();
+    with_watch_pieces(batch, |pieces| {
+        filter_watch_pages(pieces, ranges, batch, light_refresh(), guards_read);
+        ask_filtered(pieces, allow_singletons)
+    })
+}
+
+fn ask_filtered(pieces: &mut [(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
     if pieces.is_empty() || (!allow_singletons && pieces.len() < 2) {
         return Vec::new();
     }
@@ -621,7 +695,7 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     if allow_singletons {
         // A failed batch can leave uncovered ranges when it splits down
         // to individual pieces. Ask about those once for the submission.
-        ask_singletons(&pieces, &mut covered, ask_kernel);
+        ask_singletons(pieces, &mut covered, ask_kernel);
     }
     merge_page_intervals(&mut covered);
     covered
@@ -1846,7 +1920,10 @@ fn known_view(at: usize) -> bool {
     if light_refresh() && PUBLISHED.all(block, block + 1) {
         return true;
     }
-    let g = guards_read();
+    known_under(&guards_read(), block)
+}
+
+fn known_under(g: &Guards, block: usize) -> bool {
     g.is_covered(block, block + 1)
         || g.views.contains(&block)
         || g.protected.contains(&block)
@@ -4091,6 +4168,58 @@ mod watch_tests {
             vec![(first, 12, 11, u16::MAX), (first + 1, 14, 13, u16::MAX)]
         );
         journal_clear_range(first, last);
+    }
+
+    #[test]
+    fn v10_watch_batch_preserves_retries_and_bounds_guards() {
+        let ranges = (0..4096).map(|i| {
+            let at = (1_500_000 + i % 203) * PAGE;
+            (at + 1, at + PAGE + 3)
+        }).collect::<Vec<_>>();
+        let mut guards = 0;
+        let batch = watch_batch();
+        let expected = watchable_pages(&ranges, known_view);
+        with_watch_pieces(batch, |pieces| {
+            filter_watch_pages(pieces, &ranges, batch, false, || {
+                guards += 1;
+                guards_read()
+            });
+            assert_eq!(pieces, &expected);
+            assert_eq!(pieces.len(), ranges.len());
+        });
+        let reused = with_watch_pieces(batch, |pieces| {
+            assert!(pieces.is_empty());
+            pieces.capacity() >= ranges.len()
+        });
+        assert_eq!(guards, if batch { 64 } else { 4096 });
+        assert_eq!(reused, batch);
+        eprintln!("V10 watch guards={guards} reused={reused}");
+        with_watch_pieces(true, |v| v.reserve(16_385));
+        with_watch_pieces(true, |v| assert_eq!(v.capacity(), 0));
+    }
+
+    #[test]
+    fn v10_watch_scratch_falls_back_after_tls_destruction() {
+        struct Late(std::sync::mpsc::Sender<bool>);
+        impl Drop for Late {
+            fn drop(&mut self) {
+                let destroyed = WATCH_PIECES.try_with(|_| ()).is_err();
+                let result = with_watch_pieces(true, |pieces| {
+                    pieces.push((1, 2));
+                    pieces.len()
+                });
+                let _ = self.0.send(destroyed && result == 1);
+            }
+        }
+        thread_local! {
+            static LAST: std::cell::Cell<Option<Late>> = const { std::cell::Cell::new(None) };
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            LAST.set(Some(Late(tx)));
+            with_watch_pieces(true, |v| v.push((7, 9)));
+        }).join().unwrap();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
     }
 
     #[test]

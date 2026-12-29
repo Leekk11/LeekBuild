@@ -1237,6 +1237,56 @@ const PAGES: usize = 1 << 10;
 struct Page {
     live: AtomicU32,
     entries: Box<[Entry]>,
+    occupied: [AtomicU64; PAGE / 64],
+}
+
+fn live_bits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_STAGE_LIVE_BITS"))
+}
+
+impl Page {
+    // All transitions of one bit are serialized by its entry's kept lock.
+    // Replacing a kept view never clears its bit. Clearing only its key
+    // must leave it discoverable until the actual retirement.
+    fn attach(&self, i: u32) {
+        if live_bits() {
+            let at = i as usize % PAGE;
+            self.occupied[at / 64].fetch_or(1 << (at % 64), Release);
+        }
+        self.live.fetch_add(1, AcqRel);
+    }
+
+    fn detach(&self, i: u32) {
+        if live_bits() {
+            let at = i as usize % PAGE;
+            self.occupied[at / 64].fetch_and(!(1 << (at % 64)), Release);
+        }
+        self.live.fetch_sub(1, AcqRel);
+    }
+
+    fn visit(&self, mut check: impl FnMut(usize, &Entry)) {
+        let live = self.live.load(Acquire) as usize;
+        if live == 0 {
+            return;
+        }
+        // Keep the sequential walk on dense pages. Like the age hint,
+        // this scan can miss a concurrent publication until the next cycle.
+        if !live_bits() || live > PAGE / 2 {
+            for (i, entry) in self.entries.iter().enumerate() {
+                check(i, entry);
+            }
+            return;
+        }
+        for (word, bits) in self.occupied.iter().enumerate() {
+            let mut mask = bits.load(Acquire);
+            while mask != 0 {
+                let i = word * 64 + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                check(i, &self.entries[i]);
+            }
+        }
+    }
 }
 
 /// Entries by index, in pages made at their first use.
@@ -1261,6 +1311,7 @@ impl Table {
         let page = self.pages[page_idx].get_or_init(|| {
             Box::new(Page {
                 live: AtomicU32::new(0),
+                occupied: [const { AtomicU64::new(0) }; PAGE / 64],
                 entries: (0..PAGE).map(|_| Entry::default()).collect(),
             })
         });
@@ -2210,10 +2261,10 @@ fn kept_answering(e: &Entry, generation: u32, words: Option<u64>) -> Option<*con
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(page: &Page, e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64) -> Option<Arc<Kept>> {
+fn put_kept(page: &Page, i: u32, e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     if old.is_none() {
-        page.live.fetch_add(1, AcqRel);
+        page.attach(i);
     }
     let view = Arc::as_ptr(kept).cast_mut();
     let was = if quick_meta_enabled() {
@@ -2369,7 +2420,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(page, e, &mut held, &kept, new)
+        put_kept(page, i, e, &mut held, &kept, new)
     };
     drop(held);
     if let Some(old) = old {
@@ -2457,7 +2508,7 @@ fn take_entry_with(r: &Record, entry: Option<(u32, u32)>, make: bool) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(page, e, &mut held, &kept, new)
+        put_kept(page, i, e, &mut held, &kept, new)
     };
     drop(held);
     if let Some(old) = old {
@@ -2993,7 +3044,7 @@ fn forgot_in(
     // Its key cleared, then its place: it answers no more, and ends.
     e.detach();
     let kept = held.take()?;
-    page.live.fetch_sub(1, AcqRel);
+    page.detach(i);
     if kept.range.is_some()
         && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
     {
@@ -3133,25 +3184,22 @@ pub(crate) fn sweep() {
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.pages.iter().enumerate().filter(|(p, _)| sweep.visits(*p)) {
             let Some(page) = page.get() else { continue };
-            if page.live.load(Acquire) == 0 {
-                continue;
-            }
-            for (n, e) in page.entries.iter().enumerate() {
+            page.visit(|n, e| {
                 let used = e.used.load(Relaxed);
                 if used == 0 {
-                    continue;
+                    return;
                 }
                 if used + IDLE_FRAMES >= now && e.key.load(Acquire) != 0 {
-                    continue;
+                    return;
                 }
-                let Some(mut held) = claim_idle(e, now) else { continue };
+                let Some(mut held) = claim_idle(e, now) else { return };
                 e.used.store(0, Relaxed);
                 // Its key cleared, then its place: it answers no more, and
                 // ends.
                 e.detach();
                 let mut had_range = false;
                 if let Some(kept) = held.take() {
-                    page.live.fetch_sub(1, AcqRel);
+                    page.detach(n as u32);
                     had_range = kept.range.is_some();
                     count(let_go);
                     ended.push(Ended::Kept(kept));
@@ -3163,7 +3211,7 @@ pub(crate) fn sweep() {
                 {
                     ranged.remove((p * PAGE + n) as u32);
                 }
-            }
+            });
         }
     }
     for (i, shared) in SHARED.iter().enumerate() {
@@ -3899,7 +3947,7 @@ pub(super) mod tests {
         // Publish after the fast miss but keep the maker lock through the retry.
         let key = 3u64 << 32;
         let kept = fake_kept(key | 7, None);
-        assert!(put_kept(page, e, &mut held, &kept, key).is_none());
+        assert!(put_kept(page, 7, e, &mut held, &kept, key).is_none());
         let EntryTurn::Answered(answer) = entry_turn(e, 3, None) else { panic!("publication missed") };
         assert!(matches!(table_answer(e, answer), Got::Staged(t) if t.index() == 0 && !t.made));
         assert!(matches!(entry_turn(e, 3, Some(key | 8)), EntryTurn::Busy));
@@ -3935,7 +3983,7 @@ pub(super) mod tests {
         made.staged.index = 42;
         made.is_texture = true;
         let key = u64::from(at | TEXTURE) << 32 | 42;
-        assert!(put_kept(page, e, &mut held, &kept, key).is_none());
+        assert!(put_kept(page, index, e, &mut held, &kept, key).is_none());
         drop(held);
         assert_eq!(quick(&record).unwrap().index, 42);
         assert_eq!(quick_meta_enabled(), crate::draw::opt_flag("LARP_STAGE_QUICK_META"));
@@ -4593,7 +4641,7 @@ pub(super) mod tests {
         // Write order matches `put_kept`: held entry, then `view`, then `key`.
         let view_ptr = Arc::as_ptr(&kept).cast_mut();
         if e.kept.lock().unwrap().replace(kept).is_none() {
-            page.live.fetch_add(1, AcqRel);
+            page.attach(idx);
         }
         e.view.store(view_ptr, Release);
         e.key.store(key_val, Release);
@@ -4743,7 +4791,7 @@ pub(super) mod tests {
         }
         let token = Box::new(1u8);
         let resource = std::ptr::from_ref(token.as_ref()) as usize;
-        let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
+        let [idx, generation] = super::super::VIEWS.write().unwrap().entry(View::Shader(resource, None));
         // The alias pool needs these keys before resource release calls forget.
         let key = u64::from(generation) << 32 | u64::from(idx);
         assert_eq!(super::super::pool_view_keys(resource), [key]);
@@ -4766,7 +4814,7 @@ pub(super) mod tests {
             // while release retires the staged entry.
             let table_unlocked = loop {
                 if super::super::ended_count() != old_count
-                    && let Ok(views) = super::super::VIEWS.try_lock()
+                    && let Ok(views) = super::super::VIEWS.try_write()
                 {
                     break views.list[idx as usize].1 != generation;
                 }
@@ -4789,6 +4837,73 @@ pub(super) mod tests {
         assert!(held.upgrade().is_some(), "kept view must remain alive while a list is live");
         live.end();
         assert!(held.upgrade().is_none(), "kept view must drop once the last live list ends");
+    }
+
+    #[test]
+    fn v10_live_sweep_counts_only_candidates_and_preserves_generation() {
+        let table = Table::new();
+        let ranged = Mutex::new(None);
+        let base = PAGE as u32 * 2;
+        let page = table.init_page(2);
+        let mut checked = 0;
+        page.visit(|_, _| checked += 1);
+        assert_eq!(checked, 0);
+        let mut slots = Vec::new();
+        for n in 0..64 {
+            let at = n * 64 + n;
+            slots.push(at);
+            put_entry(&table, &ranged, base + at, 1, 5 << 32, None);
+            put_entry(&table, &ranged, base + at, 2, 6 << 32, None);
+            assert!(forgot_in(&table, &ranged, base + at, 5).is_none());
+        }
+        // Invalidation alone doesn't end the held reference.
+        page.entries[63 * 65].key.store(0, Release);
+        let mut seen = Vec::new();
+        page.visit(|n, e| {
+            checked += 1;
+            if e.kept.lock().unwrap().is_some() {
+                seen.push(n as u32);
+            }
+        });
+        assert_eq!(seen, slots);
+        assert_eq!(checked, if live_bits() { 64 } else { PAGE });
+        eprintln!("V10 stage entry checks={checked}");
+        for n in seen {
+            assert!(forgot_in(&table, &ranged, base + n, 6).is_some());
+        }
+        assert_eq!(page.live.load(Acquire), 0);
+        assert!(page.occupied.iter().all(|w| w.load(Acquire) == 0));
+    }
+
+    #[test]
+    fn v10_live_sweep_six_publishers_share_one_word() {
+        let table = Table::new();
+        let ranged = Mutex::new(None);
+        let page = table.init_page(0);
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|s| {
+            for id in 0..6u32 {
+                let (table, ranged, start) = (&table, &ranged, &start);
+                s.spawn(move || {
+                    start.wait();
+                    for generation in 1..=512u32 {
+                        put_entry(table, ranged, id, 1, u64::from(generation) << 32, None);
+                        assert!(forgot_in(table, ranged, id, generation).is_some());
+                    }
+                    put_entry(table, ranged, id, 1, 513 << 32, None);
+                });
+            }
+        });
+        let mut live = Vec::new();
+        page.visit(|n, e| {
+            if e.used.load(Relaxed) != 0 { live.push(n as u32); }
+        });
+        assert_eq!(live, (0..6).collect::<Vec<_>>());
+        for i in live {
+            assert!(forgot_in(&table, &ranged, i, 513).is_some());
+        }
+        assert_eq!(page.live.load(Acquire), 0);
+        assert_eq!(page.occupied[0].load(Acquire), 0);
     }
 
     #[test]
@@ -5019,7 +5134,7 @@ pub(super) mod tests {
             let mut held = e.kept.lock().unwrap();
             let old = held.replace(kept.clone());
             assert!(old.is_none());
-            page.live.fetch_add(1, AcqRel);
+            page.attach(i);
             e.publish(Arc::as_ptr(&kept).cast_mut(), kept.key, meta, key);
         }
         e.used.store(0, Relaxed);

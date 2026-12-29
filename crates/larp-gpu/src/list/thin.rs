@@ -263,11 +263,21 @@ mod carriers {
     /// have only empty ones between them. `parts`: the threads that may each
     /// take a run.
     pub(super) fn plan(slots: &[Slot], limits: &Limits, parts: u64) -> Vec<Run> {
-        let free: u64 = slots.iter().map(|s| if let Slot::Free { words, .. } = s { *words } else { 0 }).sum();
+        let (free, free_count) = slots.iter().fold((0u64, 0usize), |(words, count), slot| {
+            if let Slot::Free { words: slot_words, .. } = slot {
+                (words + *slot_words, count + 1)
+            } else {
+                (words, count)
+            }
+        });
         // The words one thread translates into a list before the next
         // recording begins another, for another thread.
         let target = (free / parts.max(1)).max(limits.run_words).min(limits.max_words);
-        let mut runs: Vec<Run> = Vec::new();
+        let mut runs: Vec<Run> = if plan_prealloc() {
+            Vec::with_capacity(free_count)
+        } else {
+            Vec::new()
+        };
         // The run being filled: its kind, the words it translates, and the
         // words and recordings of its host list.
         let mut open: Option<(u32, u64, u64, u32)> = None;
@@ -302,6 +312,14 @@ mod carriers {
             }
         }
         runs
+    }
+
+    /// Preallocate the run vector for large submissions. Each free recording
+    /// can start a run, so this capacity is an upper bound and avoids repeated
+    /// growth while the carrier planner walks 8,000+ draw submissions.
+    fn plan_prealloc() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::perf_flags::env_default_on("LARP_OPT_THIN_PLAN_PREALLOC", "thin carrier plan preallocation"))
     }
 }
 
@@ -5296,7 +5314,8 @@ fn translate_run<'a>(
 ) -> Option<(u64, &'a [u64])> {
     for (op, w) in commands {
         *calls += 1;
-        if *calls % 64 == 0 {
+        let poll = if abandon_poll_bitmask() { *calls & 63 == 0 } else { *calls % 64 == 0 };
+        if poll {
             *skip = recording.abandoned.load(Acquire);
         }
         if op == UPLOAD {
@@ -5525,6 +5544,14 @@ fn translate_run<'a>(
         }
     }
     None
+}
+
+/// Poll the abandonment flag on a power-of-two boundary. The old modulo
+/// expression remains available through the kill-switch for A/B comparison.
+#[inline]
+fn abandon_poll_bitmask() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::env_default_on("LARP_OPT_THIN_POLL_BITMASK", "thin abandonment poll bitmask"))
 }
 
 /// A single carried group needs only a stack header. Its records already

@@ -1,5 +1,5 @@
 use super::layout::{Block, COLUMN_GAP, LABEL, Layout, PAD, POOL_GAP, POOL_LABEL_X, ROW, TITLE, VALUE, gb, pool_rows};
-use super::{FrameGeneration, Lows, Vram, graph};
+use super::{Bottleneck, FrameGeneration, Lows, Vram, graph};
 use crate::text::{Face, TextStyle, baseline, fit, measure};
 use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, widgets};
 
@@ -9,6 +9,7 @@ impl Layout<'_> {
         for (r, block) in self.blocks {
             let y = r.center().y;
             match block {
+                Block::Compact(view) => compact(&mut canvas, t, r, view),
                 Block::Header(version) => {
                     widgets::logo(&mut canvas, t, Point::new(r.x, r.y), ROW);
                     let brand = TextStyle::new(Face::Bold, 15.0);
@@ -56,6 +57,46 @@ impl Layout<'_> {
         canvas.fill(Rect::new(0.0, 0.0, self.size.width, 3.0), t.accent);
         canvas.outline(Rect::new(0.0, 0.0, self.size.width, self.size.height), 10.0, 1.0, t.line_strong);
         canvas.finish(10.0)
+    }
+}
+
+fn compact(c: &mut Canvas, t: &Theme, r: Rect, view: &super::PerfView) {
+    let title = TextStyle::new(Face::Bold, 14.5);
+    let body = TextStyle::new(Face::SemiBold, 14.0);
+    let label = TextStyle::new(Face::Regular, 12.0);
+    let y = r.center().y;
+    let row_y = if view.frame_generation.is_some() { y - 7.0 } else { y };
+    widgets::logo(c, t, Point::new(r.x + PAD, row_y - ROW * 0.5), ROW);
+    let mut x = r.x + PAD + ROW + 8.0;
+    x = left(c, x, row_y, "LEEK", title, t.fg) + 12.0;
+    let displayed = view.frame_generation.as_ref().map(|f| f.fps).or(view.fps);
+    let fps = displayed.filter(|n| n.is_finite()).map(|n| format!("{n:.0}"));
+    x = left(c, x, row_y, "FPS", label, t.accent) + 4.0;
+    x = left(c, x, row_y, fps.as_deref().unwrap_or("-"), body, t.fg) + 12.0;
+    let low = view.lows.map(|l| low(l.one_percent_ms)).unwrap_or_else(|| "-".into());
+    x = left(c, x, row_y, "1%", label, t.muted) + 4.0;
+    x = left(c, x, row_y, &low, body, t.fg) + 12.0;
+    let badge = view.bottleneck.map(bottleneck_name).unwrap_or("OK");
+    let colour = view.bottleneck.map(|_| t.warn).unwrap_or(t.accent);
+    left(c, x, row_y, "Limit", label, t.muted);
+    right(c, r.right() - PAD, row_y, badge, body, colour);
+    if let Some(frame) = view.frame_generation.as_ref() {
+        let real = view.fps.filter(|n| n.is_finite()).map(|n| format!("{n:.0} real")).unwrap_or_default();
+        let fg = format!("{} {:.0}x", if frame.backend.is_empty() { "FG" } else { &frame.backend }, frame.ratio);
+        if !real.is_empty() {
+            left(c, r.x + PAD + ROW + 8.0, y + 12.0, &real, label, t.muted);
+        }
+        right(c, r.right() - PAD, y + 12.0, &fg, label, t.muted);
+    }
+}
+
+fn bottleneck_name(bottleneck: Bottleneck) -> &'static str {
+    match bottleneck {
+        Bottleneck::Cpu => "CPU",
+        Bottleneck::Gpu => "GPU",
+        Bottleneck::Vram => "VRAM",
+        Bottleneck::Ram => "RAM",
+        Bottleneck::Pso => "PSO",
     }
 }
 

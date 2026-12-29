@@ -3,7 +3,7 @@
 //! the eligibility check. Neither thread needs an address in the image.
 
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32};
 use std::time::{Duration, Instant};
 
 const NATIVE: u32 = 4;
@@ -11,6 +11,35 @@ const SMART_MAX: u32 = 6; // 1.5x, even at very low FPS.
 // Zero until the eligibility detour has actually been placed.
 static QUARTERS: AtomicU32 = AtomicU32::new(0);
 static SMART: AtomicBool = AtomicBool::new(false);
+// Live F10 override for smart mip streaming: 0 follow launcher/env, 1 force off, 2 force on.
+static SMART_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Live override from F10 (`None` follows launcher/env, `Some(false)` forces 1x, `Some(true)` forces smart).
+pub fn set_smart_override(override_val: Option<bool>) {
+    let v = match override_val {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    SMART_OVERRIDE.store(v, Release);
+    if v == 1 && SMART.load(Relaxed) {
+        QUARTERS.store(NATIVE, Relaxed);
+    }
+}
+
+pub fn smart_status() -> String {
+    if QUARTERS.load(Relaxed) == 0 {
+        return "Smart mip hook inactive on this build.".into();
+    }
+    if !SMART.load(Relaxed) {
+        return "Adaptive 4x mode is active via LARP_ADAPTIVE_MIP_LIMITS=1.".into();
+    }
+    match SMART_OVERRIDE.load(Acquire) {
+        1 => "Smart mip streaming paused (native 1x limits).".into(),
+        2 => "Smart mip streaming forced on (1.25x-1.5x with backpressure).".into(),
+        _ => "Following launcher/env (on by default, 1.25x-1.5x with backpressure).".into(),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -122,6 +151,10 @@ pub(super) fn frame() {
         return;
     }
     let smart = SMART.load(Relaxed);
+    if smart && SMART_OVERRIDE.load(Acquire) == 1 {
+        QUARTERS.store(NATIVE, Relaxed);
+        return;
+    }
     // Sample once per frame outside the pacing lock. No memory queries,
     // allocation or mutex acquisition on the smart eligibility path.
     let room = smart.then(|| {

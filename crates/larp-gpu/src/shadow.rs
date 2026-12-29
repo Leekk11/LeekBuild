@@ -919,9 +919,89 @@ struct Pending {
     list: Vec<(usize, usize)>,
     set: crate::host::FastSet<(usize, usize)>,
     closed: crate::host::FastSet<(usize, usize)>,
+    // Only allocated for a large non-card snapshot. Coordinates are clipped
+    // shadow offsets, never title addresses. Closed ranges have no bytes here.
+    snapshot: Option<Box<BTreeMap<usize, usize>>>,
+    snapshot_scanned: usize,
+}
+
+fn snapshot_union() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_SNAPSHOT_UNION"))
+}
+
+// Consume touching runs and emit only holes in [from, to), in address order.
+// The predecessor is the only run beginning before from that can meet it.
+fn cover_snapshot(
+    covered: &mut BTreeMap<usize, usize>,
+    (from, to): (usize, usize),
+    mut visit: impl FnMut(),
+) -> smallvec::SmallVec<[(usize, usize); 4]> {
+    let mut holes = smallvec::SmallVec::new();
+    if from >= to {
+        return holes;
+    }
+    visit();
+    let mut first = from;
+    if let Some((&a, &b)) = covered.range(..=from).next_back() {
+        if b >= to {
+            return holes;
+        }
+        if b >= from {
+            first = a;
+        }
+    }
+    let mut cursor = from;
+    while let Some((&a, &b)) = covered.range(first..=to).next() {
+        visit();
+        if cursor < a {
+            holes.push((cursor, a));
+        }
+        cursor = cursor.max(b);
+        covered.remove(&a);
+    }
+    if cursor < to {
+        holes.push((cursor, to));
+    }
+    covered.insert(first, cursor.max(to));
+    holes
 }
 
 impl Pending {
+    fn snapshot_parts(
+        &mut self,
+        range: (usize, usize),
+        inside: impl Fn((usize, usize)) -> (usize, usize),
+        indexed: bool,
+        mut visit: impl FnMut(),
+    ) -> smallvec::SmallVec<[(usize, usize); 4]> {
+        let span = inside(range);
+        if !indexed || self.list.len() < 32
+            || (self.snapshot.is_none() && self.snapshot_scanned < 12 * self.list.len())
+        {
+            // Partial landings followed by just a handful of declarations
+            // should not pay for rebuilding a large index each time.
+            let mut rows = self.list.iter();
+            let parts = uncovered_parts(span, rows.by_ref().filter_map(|&r| {
+                visit();
+                (r.1 > range.0 && r.0 < range.1 && r != range && !self.closed.contains(&r))
+                    .then(|| inside(r))
+            }));
+            self.snapshot_scanned += self.list.len() - rows.len();
+            return parts;
+        }
+        // A just-promoted closed range is already in list, but must still
+        // take its first snapshot. Never include it in the rebuilt union.
+        let covered = self.snapshot.get_or_insert_with(|| {
+            let runs = joined(self.list.iter().filter_map(|&r| {
+                visit();
+                (r != range && !self.closed.contains(&r)).then(|| inside(r))
+            }).filter(|&(a, b)| a < b).collect());
+            Box::new(runs.into_iter().collect())
+        });
+        cover_snapshot(covered, span, visit)
+    }
+
     fn contains(&self, range: &(usize, usize)) -> bool {
         self.set.contains(range)
     }
@@ -933,6 +1013,10 @@ impl Pending {
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
+        // One landing may remove only a subset of overlapping declarations.
+        // Rebuild lazily from the surviving ranges, under the pending lock.
+        self.snapshot = None;
+        self.snapshot_scanned = 0;
         let (set, closed) = (&mut self.set, &mut self.closed);
         self.list.retain(|r| {
             let kept = keep(r);
@@ -1941,6 +2025,45 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
+
+#[cfg(test)]
+pub(crate) fn check_warp_snapshot(host: &crate::host::Host) {
+    const BASE: usize = 0x300000;
+    const SIZE: usize = 1 << 20;
+    let (buffer, data) = host.shared_buffer(crate::hostmem::Pool::Copies, SIZE as u64).unwrap();
+    // SAFETY: the isolated WARP host owns the mapping and no GPU work uses it.
+    let gpu = unsafe {
+        data.write_bytes(0x35, SIZE);
+        buffer.GetGPUVirtualAddress()
+    };
+    let shadow = Shadow::new(buffer, data, gpu, BASE as u64, SIZE as u64);
+    // Make even an erroneous hole a deterministic failure, without ever
+    // reading uninitialized storage if the snapshot planner regresses.
+    *shadow.before.lock().unwrap() = Some(vec![0u8; SIZE]);
+    let mut ranges = Vec::new();
+    for at in (0..SIZE).step_by(8192) {
+        shadow.writing(BASE + at, 4096);
+        ranges.push((BASE + at, BASE + at + 4096));
+    }
+    take_snapshots();
+    // SAFETY: the first batch has joined and no command list reads this mapping.
+    unsafe { data.write_bytes(0x97, SIZE) };
+    shadow.writing(BASE, SIZE);
+    ranges.push((BASE, BASE + SIZE));
+    take_snapshots();
+    {
+        let snapshot = shadow.before.lock().unwrap();
+        let saved = snapshot.as_deref().unwrap();
+        for (i, chunk) in saved.chunks_exact(4096).enumerate() {
+            let expected = if i % 2 == 0 { 0x35 } else { 0x97 };
+            assert!(chunk.iter().all(|&b| b == expected), "snapshot chunk {i}");
+        }
+    }
+    shadow.copy_back_done(&ranges);
+    assert!(!shadow.writes_pending());
+    assert!(shadow.before.lock().unwrap().is_none());
+    eprintln!("V10 WARP snapshot verified {SIZE} bytes");
+}
 
 /// The snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
@@ -3704,16 +3827,7 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let parts = uncovered_parts(
-            self.inside(address, len),
-            pending.iter().filter_map(|&(a, e)| {
-                if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                    None
-                } else {
-                    Some(self.inside(a, e - a))
-                }
-            }),
-        );
+        let parts = pending.snapshot_parts(range, |(a, b)| self.inside(a, b - a), snapshot_union(), || {});
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
@@ -10058,6 +10172,72 @@ mod range_bookkeeping_tests {
             x ^= x >> 7;
             x ^= x << 17;
             x % n
+        }
+    }
+
+    #[test]
+    fn v10_snapshot_union_counts_probes_and_preserves_every_gap() {
+        let mut pending = Pending::default();
+        let mut probes = 0usize;
+        let on = snapshot_union();
+        for n in 0..4096 {
+            let r = (n * 8, n * 8 + 4);
+            let fresh = pending.snapshot_parts(r, |r| r, on, || probes += 1);
+            assert_eq!(fresh.as_slice(), [r]);
+            pending.push(r);
+        }
+        eprintln!("V10 snapshot interval visits={probes}");
+        assert_eq!(probes, if on { 496 + 32 + 4064 } else { 4096 * 4095 / 2 });
+        let holes = pending.snapshot_parts((0, 32768), |r| r, on, || {});
+        assert_eq!(holes.len(), 4096);
+        for (i, &hole) in holes.iter().enumerate() {
+            assert_eq!(hole, (8 * i + 4, 8 * i + 8));
+        }
+    }
+
+    #[test]
+    fn v10_snapshot_sparse_replacements_avoid_rebuilds() {
+        let mut pending = Pending::default();
+        for i in 0..4096 {
+            pending.push((i * 4, i * 4 + 2));
+        }
+        for i in 0..32 {
+            let r = (i * 4, i * 4 + 2);
+            pending.retain(|p| *p != r);
+            let fresh = pending.snapshot_parts(r, |r| r, true, || {});
+            assert_eq!(fresh.as_slice(), [r]);
+            pending.push(r);
+            assert!(pending.snapshot.is_none());
+        }
+    }
+
+    #[test]
+    fn v10_snapshot_matches_original_across_landings_and_closed_promotions() {
+        let mut pending = Pending::default();
+        let clip = |(a, b): (usize, usize)| (a.clamp(31, 4000) - 31, b.clamp(31, 4000) - 31);
+        let mut seed = 49u64;
+        for i in 0..3000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let a = (seed >> 52) as usize;
+            let r = (a, a + (seed as usize % 91));
+            if i % 173 == 0 {
+                pending.retain(|&(a, _)| a % 3 == i % 3);
+            }
+            if i % 7 == 0 && !pending.contains(&r) {
+                pending.push(r);
+                pending.closed.insert(r);
+                if i % 2 == 0 { continue; }
+            }
+            if pending.contains(&r) && !pending.closed.remove(&r) {
+                continue;
+            }
+            // Keep the oracle independent of the adaptive scan budget.
+            let expected = uncovered_parts(clip(r), pending.iter().filter_map(|&p| {
+                (p.1 > r.0 && p.0 < r.1 && p != r && !pending.closed(&p)).then(|| clip(p))
+            }));
+            let actual = pending.snapshot_parts(r, clip, true, || {});
+            assert_eq!(actual, expected, "iteration {i} range {r:?}");
+            pending.push(r);
         }
     }
 

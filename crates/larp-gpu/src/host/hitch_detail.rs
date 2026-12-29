@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct Totals {
     thin: Mutex<Thin>,
     phases: [AtomicU64; 5],
-    work_ns: [AtomicU64; 9],
+    work_ns: [AtomicU64; 12],
     synchronous_us: AtomicU64,
     relay_us: [AtomicU64; 11],
 }
@@ -17,7 +17,7 @@ pub(crate) struct Totals {
 pub(super) struct Sample {
     pub thin: Thin,
     pub phases: [f64; 5],
-    pub work_ms: [f64; 9],
+    pub work_ms: [f64; 12],
     pub synchronous_ms: f64,
     pub relay_ms: f64,
     pub largest_reason: &'static str,
@@ -57,6 +57,9 @@ pub(super) enum Work {
     Heap,
     Card,
     Close,
+    PreBlocked,
+    PreSweep,
+    PreObjects,
 }
 
 #[inline]
@@ -171,8 +174,22 @@ mod tests {
         totals.work(Work::Close, Duration::from_millis(2));
         let sample = totals.take();
         assert_eq!(sample.phases, [0.; 5]);
-        assert_eq!(sample.work_ms, [0., 0.5, 0., 0., 0., 0., 1., 0., 2.]);
-        assert_eq!(totals.take().work_ms, [0.; 9]);
+        assert_eq!(sample.work_ms, [0., 0.5, 0., 0., 0., 0., 1., 0., 2., 0., 0., 0.]);
+        assert_eq!(totals.take().work_ms, [0.; 12]);
+    }
+
+    #[test]
+    fn v9_pre_prep_sources_stay_separate_and_reset_each_interval() {
+        let totals = Totals::default();
+        for (kind, us) in [(Work::PreBlocked, 1000), (Work::PreSweep, 2500), (Work::PreObjects, 700)] {
+            totals.work(kind, Duration::from_micros(us));
+        }
+        let sample = totals.take();
+        assert_eq!(&sample.work_ms[..9], &[0.; 9]);
+        assert_eq!(&sample.work_ms[9..], &[1., 2.5, 0.7]);
+        assert_eq!(sample.phases, [0.; 5]);
+        assert_eq!(totals.take().work_ms, [0.; 12]);
+        assert_eq!(timed(None, Work::PreObjects, || 17), 17);
     }
 
     #[test]

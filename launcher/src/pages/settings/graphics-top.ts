@@ -37,7 +37,7 @@ export function renderGraphicsTop(fit: ConfigFit): string {
     hw?.vramBytes ? `${formatBytes(hw.vramBytes)} VRAM` : '',
     hw?.logicalCores ? `${hw.logicalCores}T CPU` : '',
   ].filter(Boolean).join(' · ')
-  const appVer = state.boot?.appVersion || '1.1.5'
+  const appVer = state.boot?.appVersion || '1.2.0'
   const lowVramCard = (hw?.vramBytes ?? 0) > 0 && (hw?.vramBytes ?? 0) < 8.5 * 2 ** 30
   return `<div class="verdict lb-hero">
       <div class="lb-hero-grid" aria-hidden="true"></div>

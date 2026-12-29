@@ -948,7 +948,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = [None::<u64>; 4];
-    crate::wcdemand::lazy::summary();
+    let (lazy_reserved, lazy_committed, lazy_saved) = crate::wcdemand::lazy::summary();
     let [live, placed_count, placed, held_count, held] = crate::resource::texture_memory_summary();
     let [idle_lowered, idle_raised, idle_max_us] = crate::resource::priority_counts();
     tracing::info!(
@@ -965,6 +965,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         committed_mb,
         pc_ram_free_mb,
         pc_commit_free_mb,
+        lazy_reserved_mb = mb(lazy_reserved),
+        lazy_committed_mb = mb(lazy_committed),
+        lazy_saved_mb = mb(lazy_saved),
         free_in_layer_heaps_mb = free,
         placed_card_free_mb,
         placed_fixed_tiles_free_mb,

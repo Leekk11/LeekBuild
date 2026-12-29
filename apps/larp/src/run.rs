@@ -54,7 +54,29 @@ pub(crate) fn load_title(
 #[cfg(feature = "pgo-flush")]
 fn start_pgo_flusher() {
     unsafe extern "C" {
+        fn __llvm_profile_get_filename() -> *const core::ffi::c_char;
+        fn __llvm_profile_set_filename(name: *const core::ffi::c_char);
         fn __llvm_profile_write_file() -> i32;
+    }
+    // `-C profile-generate=<dir>` defaults to `default_%m.profraw` (in-place merge mode),
+    // which adds the on-disk counters back into memory on every flush and doubles counts
+    // exponentially (`2^N`) across periodic writes. Switch to non-merging `run_%p.profraw`
+    // in the same directory so each flush writes an exact cumulative snapshot.
+    if std::env::var_os("LLVM_PROFILE_FILE").is_none() {
+        let cur = unsafe { __llvm_profile_get_filename() };
+        if !cur.is_null()
+            && let Ok(text) = unsafe { std::ffi::CStr::from_ptr(cur) }.to_str()
+        {
+            let target = Path::new(text)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|dir| dir.join("run_%p.profraw"))
+                .unwrap_or_else(|| Path::new("run_%p.profraw").to_path_buf());
+            if let Ok(cstr) = std::ffi::CString::new(target.to_string_lossy().as_bytes()) {
+                unsafe { __llvm_profile_set_filename(cstr.as_ptr()) };
+                tracing::info!(pattern = %target.display(), "pgo: switched periodic flush to non-merging snapshot");
+            }
+        }
     }
     let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
         loop {

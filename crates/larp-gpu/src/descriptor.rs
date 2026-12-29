@@ -132,6 +132,12 @@ impl Heap {
         self.host_with(Instant::now, host::HostHeap::new)
     }
 
+    // A recording may outlive this title wrapper. Only pin an already
+    // published instance, without replay or another allocation attempt.
+    pub(crate) fn published_host(&self) -> Option<&Arc<host::HostHeap>> {
+        self.host.get()
+    }
+
     // The record is cleared before a slot is freed. If replay already read
     // the old record, wait for publication so the free reaches the new heap.
     // The slot queue and holds locks are released by the caller. Never keep
@@ -697,7 +703,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -821,7 +827,7 @@ const fn ownerless_cap() -> usize {
     1 << 20
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     live: Some(&LIVE_VIEWS),
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
@@ -830,6 +836,33 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     shapes: 0,
     ownerless: std::collections::VecDeque::new(),
 });
+// Writers retain one exclusive registry lock. Independent misses can read
+// together; the exclusive baseline remains available for runtime A/B.
+enum ViewsRead<'a> {
+    Shared(std::sync::RwLockReadGuard<'a, Views>),
+    Exclusive(std::sync::RwLockWriteGuard<'a, Views>),
+}
+
+impl std::ops::Deref for ViewsRead<'_> {
+    type Target = Views;
+    fn deref(&self) -> &Views {
+        match self { Self::Shared(g) => g, Self::Exclusive(g) => g }
+    }
+}
+
+fn view_read_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_VIEW_READ_SHARED"))
+}
+
+fn read_views(shared: bool) -> ViewsRead<'static> {
+    if shared {
+        ViewsRead::Shared(VIEWS.read().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        ViewsRead::Exclusive(VIEWS.write().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1020,7 +1053,7 @@ fn shape_lookup(shape: &Shape) -> ShapeFound {
 fn number_new_shape(shape: Shape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let n = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
+    let n = VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
     cache_shape(shape, h, n);
     Some(n)
 }
@@ -1192,7 +1225,7 @@ impl Views {
     fn mark_live(&self, i: u32, generation: u32) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let Some(page) = self.live.and_then(|pages| pages.get(i as usize / LIVE_PAGE)) else { return };
-        if !fast_write_enabled() && !view_l1_enabled() {
+        if !fast_write_enabled() && !view_l1_enabled() && !view_intern_enabled() {
             return;
         }
         let page = page.get_or_init(|| (0..LIVE_PAGE).map(|_| AtomicU32::new(0)).collect());
@@ -1281,7 +1314,7 @@ fn words_for(mut view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    registry_words(view)
 }
 
 /// The view descriptor is already normalized. Only the record uses the
@@ -1317,8 +1350,80 @@ fn words_for_placed_normalized(view: &View) -> [u32; 2] {
             return placed_words(n, address);
         }
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(canonical())
+    registry_words(canonical())
 }
+
+fn view_intern_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_VIEW_INTERN_L1"))
+}
+
+#[derive(Default)]
+struct ViewIntern {
+    sets: Vec<[Option<(View, [u32; 2])>; 2]>,
+}
+
+impl ViewIntern {
+    fn set(view: &View) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut hash = stage::KeyHasher::default();
+        view.hash(&mut hash);
+        hash.finish() as usize & 127
+    }
+
+    fn get(&mut self, set: usize, view: &View) -> Option<[u32; 2]> {
+        let ways = self.sets.get_mut(set)?;
+        let way = ways.iter().position(|entry| entry.as_ref().is_some_and(|(key, _)| key == view))?;
+        let words = ways[way].as_ref()?.1;
+        if !registry_alive(words[0], words[1]) {
+            ways[way] = None;
+            return None;
+        }
+        if way != 0 { ways.swap(0, way); }
+        Some(words)
+    }
+
+    fn insert(&mut self, set: usize, view: View, words: [u32; 2]) {
+        if self.sets.is_empty() { self.sets.resize_with(128, || [None, None]); }
+        let ways = &mut self.sets[set];
+        ways[1] = ways[0].replace((view, words));
+    }
+}
+
+thread_local! {
+    static VIEW_INTERN: std::cell::RefCell<ViewIntern> = std::cell::RefCell::new(ViewIntern::default());
+    #[cfg(test)]
+    static VIEW_REGISTRY_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// Constants and compact placed/mip records never reach this cache. Check the
+// complete normalized View and the registry's live generation on every hit.
+// Revocation and address reuse have exactly the same lifetime as locked entry().
+fn registry_words(view: View) -> [u32; 2] {
+    registry_words_with(view, view_intern_enabled())
+}
+
+fn registry_words_with(view: View, cache: bool) -> [u32; 2] {
+    let set = if cache { ViewIntern::set(&view) } else { 0 };
+    if cache && let Some(words) = VIEW_INTERN.try_with(|local| local.borrow_mut().get(set, &view)).ok().flatten() {
+        return words;
+    }
+    #[cfg(test)]
+    VIEW_REGISTRY_WRITES.set(VIEW_REGISTRY_WRITES.get() + 1);
+    if !cache {
+        return VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view);
+    }
+    let words = VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone());
+    if cache && registry_alive(words[0], words[1]) {
+        // A descriptor can also be made by another TLS value's destructor.
+        // A cache already destroyed on this thread simply stays a miss.
+        let _ = VIEW_INTERN.try_with(|local| local.borrow_mut().insert(set, view, words));
+    }
+    words
+}
+
+#[cfg(test)]
+pub(crate) mod v9_tests;
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
@@ -1331,7 +1436,7 @@ fn words_for_placed_normalized(view: &View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = read_views(view_read_shared());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1914,7 +2019,7 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
 /// can outlive its view and already name an unrelated resource. Only the
 /// primary resource owns the copy shown by the descriptor.
 pub(crate) fn pool_view_keys(resource: usize) -> Vec<u64> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
+    read_views(view_read_shared()).pool_view_keys(resource)
 }
 
 impl Views {
@@ -1939,7 +2044,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1988,26 +2093,88 @@ thread_local! {
         const { std::cell::RefCell::new([const { None }; VIEW_WAYS]) };
 }
 
+type ViewCacheEntry = (u32, u32, View);
+
+#[derive(Default)]
+struct ViewCache512 {
+    // Allocated once on the first registry hit, never for compact views.
+    sets: Vec<[Option<ViewCacheEntry>; 2]>,
+}
+
+impl ViewCache512 {
+    fn set(i: u32) -> usize { ((i ^ (i >> 8)) & 255) as usize }
+
+    fn get(&mut self, i: u32, generation: u32) -> Option<View> {
+        let set = self.sets.get_mut(Self::set(i))?;
+        let way = set.iter().position(|entry| entry.as_ref().is_some_and(|(key, stamp, _)| {
+            *key == i && *stamp == generation
+        }))?;
+        if !registry_alive(i, generation) {
+            set[way] = None;
+            return None;
+        }
+        if way != 0 { set.swap(0, way); }
+        Some(set[0].as_ref()?.2.clone())
+    }
+
+    fn insert(&mut self, i: u32, generation: u32, view: View) {
+        if self.sets.is_empty() { self.sets.resize_with(256, || [None, None]); }
+        let set = &mut self.sets[Self::set(i)];
+        set[1] = set[0].replace((i, generation, view));
+    }
+}
+
+thread_local! {
+    static VIEW_CACHE_512: std::cell::RefCell<ViewCache512> =
+        std::cell::RefCell::new(ViewCache512::default());
+    #[cfg(test)]
+    static VIEW_REGISTRY_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn view_cache_512() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_VIEW_CACHE_512"))
+}
+
 fn registry_view(i: u32, generation: u32) -> Option<View> {
-    let cache = view_l1_enabled();
+    registry_view_with(i, generation, view_l1_enabled(), view_cache_512(), view_read_shared())
+}
+
+fn registry_view_with(i: u32, generation: u32, cache: bool, wide: bool, shared: bool) -> Option<View> {
     let way = i as usize % VIEW_WAYS;
-    if cache && let Some(view) = VIEW_L1.with_borrow(|entries| {
-        let (key, stamp, view) = entries[way].as_ref()?;
-        (*key == i && *stamp == generation && registry_alive(i, generation)).then(|| view.clone())
-    }) {
-        return Some(view);
+    if cache {
+        let hit = if wide {
+            VIEW_CACHE_512.try_with(|entries| entries.borrow_mut().get(i, generation)).ok().flatten()
+        } else {
+            VIEW_L1.with_borrow(|entries| {
+                let (key, stamp, view) = entries[way].as_ref()?;
+                (*key == i && *stamp == generation && registry_alive(i, generation)).then(|| view.clone())
+            })
+        };
+        if hit.is_some() { return hit; }
     }
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    if *current != generation {
-        return None;
-    }
+    #[cfg(test)]
+    VIEW_REGISTRY_READS.set(VIEW_REGISTRY_READS.get() + 1);
+    let view = {
+        let views = read_views(shared);
+        let (view, current) = views.list.get(i as usize)?;
+        if *current != generation {
+            return None;
+        }
+        view.clone()
+    };
+    // Drop the registry guard before the first TLS allocation. The cached
+    // value is just a description; every later hit rechecks its generation.
     // A free slot already has its *next* generation but still holds the
     // old value. Never cache it, even for a malformed record naming it.
     if cache && registry_alive(i, generation) {
-        VIEW_L1.with_borrow_mut(|entries| entries[way] = Some((i, generation, view.clone())));
+        if wide {
+            let _ = VIEW_CACHE_512.try_with(|entries| entries.borrow_mut().insert(i, generation, view.clone()));
+        } else {
+            VIEW_L1.with_borrow_mut(|entries| entries[way] = Some((i, generation, view.clone())));
+        }
     }
-    Some(view.clone())
+    Some(view)
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -3075,7 +3242,7 @@ mod placed_view_tests {
     fn view_l1_checks_full_key_and_revocation_even_without_copy_hints() {
         let test = "descriptor::placed_view_tests::view_l1_checks_full_key_and_revocation_even_without_copy_hints";
         if stage::tests::run_isolated_with(test, |cmd| {
-            cmd.env("LARP_OPT_VIEW_L1", "1").env("LARP_COPY_SIMPLE_FAST_WRITE", "0");
+            cmd.env("LARP_OPT_VIEW_L1", "1").env("LARP_OPT_VIEW_CACHE_512", "0").env("LARP_COPY_SIMPLE_FAST_WRITE", "0");
         }) {
             return;
         }
@@ -3099,8 +3266,8 @@ mod placed_view_tests {
         assert_ne!(stamp, generation);
         assert_eq!(view_at(i, generation), None);
         assert_eq!(view_at(j, stamp), Some(next));
-        VIEWS.lock().unwrap().revoke(j, GENERATIONS);
-        VIEWS.lock().unwrap().mark_live(j, stamp);
+        VIEWS.write().unwrap().revoke(j, GENERATIONS);
+        VIEWS.write().unwrap().mark_live(j, stamp);
         assert!(!registry_alive(j, stamp), "wrapped generation must stay uncached");
     }
 
@@ -3602,7 +3769,7 @@ mod placed_view_tests {
             }
             _ => unreachable!(),
         }
-        VIEWS.lock().unwrap().entry(view)
+        VIEWS.write().unwrap().entry(view)
     }
 
     #[test]
@@ -3682,7 +3849,7 @@ mod placed_view_tests {
                 crate::frame::wait(std::ptr::null(), 0, 0, std::ptr::null(), 2, std::ptr::null_mut());
             }
         }
-        VIEWS.lock().unwrap().shapes = SHAPES;
+        VIEWS.write().unwrap().shapes = SHAPES;
         assert_eq!(compare(placed_sample(false, false, BASE, 20), false), 0);
         assert_eq!(compare(placed_sample(true, true, 0x10000, 21), false), 0);
     }

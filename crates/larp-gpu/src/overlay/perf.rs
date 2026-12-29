@@ -8,19 +8,21 @@ use std::time::Instant;
 
 use larp_overlay::perf::{Cpu, Lows};
 
-/// The panel's size: off, simple (FPS, frame time, 1% low), or full.
+/// The panel's size: off, simple, full, or the streamer-friendly compact panel.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
     Simple = 1,
     Full = 2,
+    Compact = 3,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
+        match n % 4 {
             1 => Size::Simple,
             2 => Size::Full,
+            3 => Size::Compact,
             _ => Size::Off,
         }
     }
@@ -40,6 +42,7 @@ fn toggles() -> u32 {
     let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => Size::Off,
         "mini" | "small" | "simple" => Size::Simple,
+        "compact" | "stream" | "streamer" => Size::Compact,
         _ => Size::Full,
     };
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
@@ -51,21 +54,41 @@ pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
 }
 
-/// Cycles the performance overlay: Off -> Simple -> Full -> Off.
+/// Cycles the performance overlay: Off -> Simple -> Full -> Compact -> Off.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let mut held = sampler::lock();
     let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    apply_toggle(&mut held, next);
+}
+
+/// Explicitly sets the performance overlay mode (used by F10 settings).
+pub fn set_mode(size: Size) {
+    toggles();
+    let mut held = sampler::lock();
+    let cur = TOGGLES.load(Ordering::Acquire);
+    let rem = cur % 4;
+    let want = size as u32;
+    let next = if rem == want {
+        cur
+    } else {
+        let delta = (want + 4 - rem) % 4;
+        TOGGLES.fetch_add(delta, Ordering::AcqRel).wrapping_add(delta)
+    };
+    apply_toggle(&mut held, next);
+}
+
+fn apply_toggle(held: &mut Option<sampler::Sampler>, next: u32) {
     match Size::of(next) {
         Size::Off => {
             *held = None;
             sampler::clear();
             super::hide_corner();
         }
-        Size::Simple | Size::Full => {
-            // Preserve collected frame history when switching Simple -> Full
+        Size::Simple | Size::Full | Size::Compact => {
+            // Preserve collected frame history when switching modes
             // and force an immediate redraw on the next frame.
             if let Some(s) = held.as_mut() {
                 s.switch_session(next);
@@ -421,7 +444,7 @@ mod sampler {
     use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
-    use larp_overlay::perf::{FrameGeneration, FrameWarp, Full, Pipelines};
+    use larp_overlay::perf::{Bottleneck, FrameGeneration, FrameWarp, Full, Pipelines};
     use larp_overlay::PerfView;
 
     use crate::overlay::{self, advisor};
@@ -691,8 +714,13 @@ mod sampler {
         }
 
         fn view_with(&self, fg: FrameGen, diagnosis: Option<advisor::Diagnosis>) -> PerfView {
-            let full = Size::of(self.toggles) == Size::Full;
+            let size = Size::of(self.toggles);
+            let full = size == Size::Full;
+            let compact = size == Size::Compact;
             let rate = self.rate();
+            let full_metrics = (full || compact).then(|| self.full());
+            let detected = full_metrics.as_ref().and_then(bottleneck);
+            let smooth = smooth_bottleneck(detected);
             PerfView {
                 version: overlay::version().into(),
                 fps: rate.map(|(fps, _)| fps as f32),
@@ -702,7 +730,9 @@ mod sampler {
                 render: crate::dlss::dispatch_sizes().map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh])),
                 lows: super::frame_lows(self.minute.iter().copied()),
                 limiter: diagnosis.filter(|d| full || d.is_memory()).and_then(|d| d.limiter()),
-                full: full.then(|| Box::new(self.full())),
+                full: if full { full_metrics.map(Box::new) } else { None },
+                compact,
+                bottleneck: smooth,
             }
         }
 
@@ -721,6 +751,93 @@ mod sampler {
                 pipelines: pipelines(crate::pipeline::host_counts()),
             }
         }
+    }
+
+    /// Hysteresis for the overlay bottleneck badge (evaluated on the 250 ms
+    /// overlay worker thread, so a single frame dip does not cause flicker).
+    const BOTTLENECK_HOLD_TICKS: u8 = 3;
+
+    #[derive(Default)]
+    struct BottleneckHold {
+        active: Option<Bottleneck>,
+        ticks: u8,
+    }
+
+    impl BottleneckHold {
+        fn update(&mut self, detected: Option<Bottleneck>) -> Option<Bottleneck> {
+            match (self.active, detected) {
+                (cur, next) if cur == next => {
+                    self.ticks = if cur.is_some() { BOTTLENECK_HOLD_TICKS } else { 0 };
+                    cur
+                }
+                (None, Some(next)) => {
+                    self.active = Some(next);
+                    self.ticks = BOTTLENECK_HOLD_TICKS;
+                    Some(next)
+                }
+                (Some(cur), Some(next)) if severity(next) > severity(cur) => {
+                    self.active = Some(next);
+                    self.ticks = BOTTLENECK_HOLD_TICKS;
+                    Some(next)
+                }
+                (Some(cur), next) => {
+                    if self.ticks > 1 {
+                        self.ticks -= 1;
+                        Some(cur)
+                    } else {
+                        self.active = next;
+                        self.ticks = if next.is_some() { BOTTLENECK_HOLD_TICKS } else { 0 };
+                        next
+                    }
+                }
+                (None, None) => None,
+            }
+        }
+    }
+
+    fn severity(kind: Bottleneck) -> u8 {
+        match kind {
+            Bottleneck::Gpu | Bottleneck::Cpu => 1,
+            Bottleneck::Pso => 2,
+            Bottleneck::Ram | Bottleneck::Vram => 3,
+        }
+    }
+
+    fn smooth_bottleneck(detected: Option<Bottleneck>) -> Option<Bottleneck> {
+        static HOLD: Mutex<BottleneckHold> = Mutex::new(BottleneckHold { active: None, ticks: 0 });
+        HOLD.lock().unwrap_or_else(|e| e.into_inner()).update(detected)
+    }
+
+    fn bottleneck(full: &Full) -> Option<Bottleneck> {
+        let mut best = None;
+        let mut score = 0.0f32;
+        let mut consider = |kind, value: f32, threshold: f32| {
+            if value.is_finite() && value >= threshold && value > score {
+                score = value;
+                best = Some(kind);
+            }
+        };
+        if let Some(gpu) = full.gpu_percent {
+            consider(Bottleneck::Gpu, (gpu / 100.0).clamp(0.0, 1.0), 0.88);
+        }
+        if let Some(cpu) = full.cpu {
+            let busiest = cpu.busiest_thread.unwrap_or(cpu.own).max(cpu.own);
+            consider(Bottleneck::Cpu, (busiest / 100.0).clamp(0.0, 1.0), 0.88);
+        }
+        if let Some(vram) = full.vram.as_ref() {
+            let target = vram.target.filter(|n| *n > 0).unwrap_or(vram.budget);
+            if target > 0 {
+                consider(Bottleneck::Vram, vram.used as f32 / target as f32, 0.94);
+            }
+        }
+        if full.ram_total > 0 {
+            consider(Bottleneck::Ram, full.ram as f32 / full.ram_total as f32, 0.90);
+        }
+        let total = full.pipelines.ready.saturating_add(full.pipelines.making).saturating_add(full.pipelines.queued);
+        if total > 0 && full.pipelines.making > 0 {
+            consider(Bottleneck::Pso, full.pipelines.making as f32 / total as f32, 0.10);
+        }
+        best
     }
 
     fn physical_ram() -> u64 {
@@ -764,6 +881,20 @@ mod sampler {
         use crate::hostmem::{Account, POOLS, Pool};
         use crate::overlay::advisor::{Diagnosis, VramFix};
         use larp_overlay::perf::Lows;
+
+        #[test]
+        fn bottleneck_hysteresis_and_priority_work() {
+            let mut hold = BottleneckHold::default();
+            assert_eq!(hold.update(None), None);
+            assert_eq!(hold.update(Some(Bottleneck::Cpu)), Some(Bottleneck::Cpu));
+            // Single quiet tick keeps Cpu held (no flicker).
+            assert_eq!(hold.update(None), Some(Bottleneck::Cpu));
+            assert_eq!(hold.update(None), Some(Bottleneck::Cpu));
+            assert_eq!(hold.update(None), None);
+            // Higher severity (Vram > Cpu) preempts immediately.
+            assert_eq!(hold.update(Some(Bottleneck::Cpu)), Some(Bottleneck::Cpu));
+            assert_eq!(hold.update(Some(Bottleneck::Vram)), Some(Bottleneck::Vram));
+        }
 
         #[test]
         fn graph_retains_twelve_seconds_across_rates_and_snapshots() {

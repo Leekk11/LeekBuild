@@ -945,6 +945,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'setup-restore':
     case 'setup-fix':
     case 'setup-apply-all':
+    case 'doctor-refresh':
+    case 'doctor-action':
+    case 'reset-shader-cache':
       await runSetupAction(name, triggerBtn)
       updateSystemBadge()
       break

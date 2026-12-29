@@ -96,6 +96,7 @@ pub struct LaunchOptions {
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
     pub perf_overlay: bool,
+    pub perf_overlay_mode: String,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub auto_runtimes: bool,
@@ -123,6 +124,22 @@ pub struct LaunchOptions {
     /// Run the bundled NoMesh compute-emulation core (`leek_build_nomesh.exe`)
     /// for AMD RX 5000 (RDNA 1) and other GPUs without hardware Mesh Shaders.
     pub nomesh: bool,
+    /// `LARP_XMEM_LAZY_COMMIT=1`: fault-on-demand commit for coherent XMem heaps.
+    pub lazy_commit: bool,
+    /// `LARP_OPT_COPY_SLAB_TRIM=1`: aggressively reclaim cold copy slabs (1 s / 30 frames).
+    pub copy_slab_trim: bool,
+    /// `LARP_OPT_SMART_MIP_STREAM`: bounded 1.25x-1.5x mip streaming with backpressure (default on).
+    pub smart_mip_stream: bool,
+    /// `LARP_OPT_SUBRENDER_BALANCE=1`: skip +1 subrender boost on <=12T CPUs while thin waits.
+    pub subrender_balance: bool,
+    /// `LARP_INLINE_COMPUTE_V2=1` + `LARP_INLINE_GRAPHICS_BIND=1`: native inline root bindings.
+    pub inline_bind_v2: bool,
+    /// `LARP_SUBRENDER_SKIP_YIELD=1`: skip verified Sleep(0) yield inside title recording tasks.
+    pub skip_task_yield: bool,
+    /// `LARP_OPT_DYNAMIC_BLOCKS=1`: allocate 256/512 dynamic descriptor blocks under load.
+    pub dynamic_blocks: bool,
+    /// `LARP_LOG_HITCH_DETAIL=1`: log detailed thin_wait & prep phase breakdown on hitches.
+    pub hitch_detail: bool,
 }
 
 impl LaunchOptions {
@@ -183,6 +200,7 @@ impl Default for LaunchOptions {
             lazy_pipelines: false,
             prepare_mode: "full".into(),
             perf_overlay: false,
+            perf_overlay_mode: "full".into(),
             hide_pipeline_banner: false,
             auto_minimize: true,
             auto_runtimes: false,
@@ -205,6 +223,14 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
             nomesh: false,
+            lazy_commit: false,
+            copy_slab_trim: false,
+            smart_mip_stream: true,
+            subrender_balance: false,
+            inline_bind_v2: false,
+            skip_task_yield: false,
+            dynamic_blocks: false,
+            hitch_detail: false,
         }
     }
 }

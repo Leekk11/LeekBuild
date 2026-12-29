@@ -34,6 +34,7 @@ pub(super) struct Layout<'a> {
 }
 
 pub(super) enum Block<'a> {
+    Compact(&'a PerfView),
     Header(&'a str),
     Rate { displayed: f32, real: Option<f32> },
     Resolution(Option<([u32; 2], [u32; 2])>, Option<&'a FrameGeneration>),
@@ -48,6 +49,12 @@ pub(super) enum Block<'a> {
 
 impl<'a> Layout<'a> {
     pub fn new(view: &'a PerfView) -> Self {
+        if view.compact {
+            return Self {
+                size: Size::new(430.0, 54.0),
+                blocks: vec![(Rect::new(0.0, 0.0, 430.0, 54.0), Block::Compact(view))],
+            };
+        }
         let full = view.full.as_deref();
         let width = if full.is_some() { 316.0 } else { 280.0 };
         let mut layout = Self { size: Size::new(width, 0.0), blocks: Vec::with_capacity(20) };
@@ -79,7 +86,7 @@ impl<'a> Layout<'a> {
             layout.push(10.0, height, Block::Limiter { heading, tip, urgent: limit.urgent });
         }
         if let Some(full) = full {
-            layout.resources(full);
+            layout.resources(full, view.bottleneck);
             if let Some(warp) = &full.frame_warp {
                 layout.warp(warp);
             }
@@ -113,7 +120,7 @@ impl<'a> Layout<'a> {
         self.push(gap, ROW, Block::Meter { label, value, fraction, warn });
     }
 
-    fn resources(&mut self, full: &'a Full) {
+    fn resources(&mut self, full: &'a Full, bottleneck: Option<super::Bottleneck>) {
         if let Some(gpu) = full.gpu_percent {
             self.meter("GPU", percent(gpu), Some(gpu / 100.0), false);
         }
@@ -130,6 +137,16 @@ impl<'a> Layout<'a> {
         self.meter("RAM", format!("{:.1} GB", gb(full.ram)), ram, ram.is_some_and(|f| f >= 1.0));
         if let Some(mb) = full.copied_mb {
             self.line(3.0, "Copied per frame", format!("{mb:.1} MB"), false);
+        }
+        if let Some(b) = bottleneck {
+            let name = match b {
+                super::Bottleneck::Cpu => "CPU",
+                super::Bottleneck::Gpu => "GPU",
+                super::Bottleneck::Vram => "VRAM",
+                super::Bottleneck::Ram => "RAM",
+                super::Bottleneck::Pso => "PSO",
+            };
+            self.line(3.0, "Bottleneck", name.into(), true);
         }
         if let Some(vram) = &full.vram {
             let rows = pool_rows(&vram.pools, self.size.width - 2.0 * PAD).count() as f32;

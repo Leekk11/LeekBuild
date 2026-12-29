@@ -2,7 +2,7 @@ import { renderRunnerSetup, setupReport } from '../runner-settings'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
-import { applyPresetSettings, consoleProfileEdit } from '../graphics-presets'
+import { applyGraphicsPreset, applyPresetSettings, consoleProfileEdit } from '../graphics-presets'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
 import {
@@ -19,7 +19,16 @@ import {
 } from '../render'
 import { state } from '../state'
 import { updateCoreMismatch } from '../core-pairing'
-import { type FsrVersions, type Package, type RuntimeStatus, type SetupCheck, type SetupOutcome, type SetupPreview } from '../types'
+import {
+  type FsrVersions,
+  type Package,
+  type RuntimeStatus,
+  type SessionReport,
+  type SetupCheck,
+  type SetupOutcome,
+  type SetupPreview,
+  type ShaderCacheResetResult,
+} from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { clearTrimUndo } from '../vram-fit'
@@ -630,6 +639,149 @@ function renderSetupRow(check: SetupCheck): string {
     </article>`
 }
 
+function doctorBadgeMeta(kind: SessionReport['bottleneck']): [string, string] {
+  switch (kind) {
+    case 'ok': return [t('Healthy'), 'is-ok']
+    case 'cpu': return [t('CPU limited'), 'is-warn']
+    case 'gpu': return [t('GPU limited'), 'is-warn']
+    case 'ram': return [t('RAM / Commit'), 'is-bad']
+    case 'vram': return [t('VRAM pressure'), 'is-bad']
+    case 'pso': return [t('Shader compile'), 'is-warn']
+    case 'crash': return [t('Crash / Errors'), 'is-bad']
+    default: return [t('Last session'), '']
+  }
+}
+
+async function refreshDoctor(): Promise<void> {
+  if (state.doctorLoading) return
+  state.doctorLoading = true
+  state.doctorRequested = true
+  if (state.tab === 'System') views.renderPane()
+  try {
+    state.doctorReport = await invoke<SessionReport>('analyze_last_session', { config: state.config })
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    state.doctorLoading = false
+    if (state.tab === 'System') views.renderPane()
+  }
+}
+
+async function resetShaderCache(): Promise<void> {
+  if (state.cacheResetBusy || state.starting || isBusyProcess()) return
+  state.cacheResetBusy = true
+  views.renderPane()
+  try {
+    const res = await invoke<ShaderCacheResetResult>('reset_shader_cache', { config: state.config })
+    if (res.cleared) {
+      setNotice(t('Shader cache moved to backup ({0} files, {1}).', res.movedFiles, formatBytes(res.movedBytes)))
+    } else {
+      setNotice(t('Shader cache is already empty.'))
+    }
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    state.cacheResetBusy = false
+    views.renderPane()
+  }
+}
+
+async function applyDoctorAction(actionId: string): Promise<void> {
+  if (!actionId) return
+  switch (actionId) {
+    case 'clear-shader-cache':
+      await resetShaderCache()
+      break
+    case 'enable-lazy-commit':
+      state.config.launch.lazyCommit = true
+      await saveConfig()
+      setNotice(t('Enable Lazy Commit') + ' ✓')
+      await refreshDoctor()
+      break
+    case 'enable-copy-trim':
+      state.config.launch.copySlabTrim = true
+      await saveConfig()
+      setNotice(t('Enable Copy-Slab Trim') + ' ✓')
+      await refreshDoctor()
+      break
+    case 'enable-subrender-balance':
+      state.config.launch.subrenderBalance = true
+      await saveConfig()
+      setNotice(t('Enable CPU Balance') + ' ✓')
+      await refreshDoctor()
+      break
+    case 'apply-low-vram':
+      clearTrimUndo()
+      applyGraphicsPreset('low-vram')
+      setNotice(t('Apply 6–8 GB VRAM preset') + ' ✓')
+      await refreshDoctor()
+      break
+  }
+}
+
+function renderDoctorCard(): string {
+  const r = state.doctorReport
+  const busy = state.doctorLoading
+  const cacheDisabled = state.cacheResetBusy || state.starting || isBusyProcess() ? ' disabled' : ''
+  const [badgeText, badgeCls] = doctorBadgeMeta(r?.bottleneck ?? 'none')
+  const metrics = r?.found ? `
+    <div class="lb-doctor-grid">
+      <div class="lb-doctor-stat">
+        <span>${tx('Median FPS')}</span>
+        <strong>${r.fpsP50 != null ? esc(r.fpsP50.toFixed(1)) : '—'}</strong>
+        <small>${r.fpsMean != null ? `avg ${r.fpsMean.toFixed(1)} · max ${r.fpsMax?.toFixed(0) ?? '—'}` : `${r.gameplaySeconds} s`}</small>
+      </div>
+      <div class="lb-doctor-stat">
+        <span>${tx('10% Low')}</span>
+        <strong>${r.fpsP10 != null ? esc(r.fpsP10.toFixed(1)) : '—'}</strong>
+        <small>${r.frameMsMed != null ? `${r.frameMsMed.toFixed(1)} ms · p95 ${r.frameMsP95?.toFixed(1) ?? '—'}` : '—'}</small>
+      </div>
+      <div class="lb-doctor-stat">
+        <span>${tx('Hitches')}</span>
+        <strong>${r.hitches}</strong>
+        <small>${r.hitchesPerMin != null ? `${r.hitchesPerMin.toFixed(1)}/min` : (r.dominantHitch ?? '—')}</small>
+      </div>
+      <div class="lb-doctor-stat">
+        <span>${tx('Min free commit')}</span>
+        <strong>${r.minCommitFreeMb != null ? `${(r.minCommitFreeMb / 1024).toFixed(1)} GB` : '—'}</strong>
+        <small>${r.lazySavedMb ? `Lazy −${(r.lazySavedMb / 1024).toFixed(1)} GB` : (r.copiesMb != null ? `Copies ${r.copiesMb} MB` : '—')}</small>
+      </div>
+    </div>` : ''
+  const recs = r?.recommendations?.length ? `
+    <div class="lb-doctor-recs">
+      ${r.recommendations.map(rec => `
+        <div class="lb-doctor-rec">
+          <div>
+            <strong>${esc(t(rec.title))}</strong>
+            <p>${esc(rec.detail)}</p>
+          </div>
+          ${rec.action ? `<button type="button" class="btn sm primary" data-action="doctor-action" data-doctor-action="${esc(rec.action)}"${state.cacheResetBusy || busy ? ' disabled' : ''}>${esc(t(rec.actionLabel || rec.title))}</button>` : ''}
+        </div>`).join('')}
+    </div>` : ''
+  const metaLine = r?.found
+    ? [r.version ? `v${r.version}` : '', r.console ?? '', r.resolution ?? '', r.gameplaySeconds ? `${Math.max(1, Math.round(r.gameplaySeconds / 60))} min` : ''].filter(Boolean).join(' · ')
+    : ''
+  return `
+    <section class="lb-doctor-card" aria-labelledby="doctor-heading">
+      <div class="lb-doctor-head">
+        <div>
+          <div class="lb-doctor-title-row">
+            <h2 class="card-title" id="doctor-heading">${tx('FPS & Crash Doctor')}</h2>
+            <span class="lb-doctor-badge ${badgeCls}">${esc(badgeText)}</span>
+            ${metaLine ? `<span class="runtime-detail">${esc(metaLine)}</span>` : ''}
+          </div>
+          <p class="runtime-detail">${esc(r ? t(r.summary) : t('No gameplay session found in launcher.log yet. Play a short run to see FPS, hitches and bottleneck diagnosis.'))}</p>
+        </div>
+        <div class="lb-doctor-actions">
+          <button type="button" class="btn sm" data-action="doctor-refresh"${busy ? ' disabled' : ''}>${icons.refresh}<span>${busy ? tx('Analyzing…') : tx('Analyze last run')}</span></button>
+          <button type="button" class="btn sm ghost" data-action="reset-shader-cache"${cacheDisabled}>${icons.revert}<span>${state.cacheResetBusy ? tx('Resetting…') : tx('Reset shader cache')}</span></button>
+        </div>
+      </div>
+      ${metrics}
+      ${recs}
+    </section>`
+}
+
 function renderSetup(): string {
   const fixable = state.setupChecks.filter(isBulkSetupFix)
   const recommendations = state.setupChecks.filter(check => check.id !== 'setup' || !state.boot?.platform?.runnerChoices.length)
@@ -642,6 +794,7 @@ function renderSetup(): string {
         <button type="button" class="btn" id="setup-recheck" data-action="setup-recheck">${icons.refresh}<span>${tx('Recheck all')}</span></button>
       </div>
       ${renderHardware()}
+      ${renderDoctorCard()}
       <div class="page-cols"><div class="page-main">
       <div id="play-facts" hidden></div>
       ${state.boot?.platform?.runnerChoices.length ? renderRunnerSetup() : ''}
@@ -683,6 +836,9 @@ const systemPage: Page = {
     }
     wireComponentMenus()
     drawRuntimeProgress()
+    if (!state.doctorRequested && !state.doctorLoading) {
+      void refreshDoctor()
+    }
   },
 }
 
@@ -717,6 +873,17 @@ async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Pro
     }
     case 'setup-apply-all':
       await applyAllSetupFixes()
+      break
+    case 'doctor-refresh':
+      await refreshDoctor()
+      break
+    case 'doctor-action': {
+      const actionId = triggerBtn?.dataset.doctorAction ?? ''
+      await applyDoctorAction(actionId)
+      break
+    }
+    case 'reset-shader-cache':
+      await resetShaderCache()
       break
   }
 }

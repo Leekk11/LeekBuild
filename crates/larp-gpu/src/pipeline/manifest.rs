@@ -60,6 +60,11 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_OPT_RESOURCE_READ_SHARED", "LARP_OPT_RESOURCE_BORROW", "LARP_OPT_HOST_VIEW_L1",
+    "LARP_OPT_REFRESH_BATCH_L1", "LARP_OPT_TOUCH_STREAM_MERGE",
+    "LARP_OPT_WATCH_BATCH", "LARP_OPT_SNAPSHOT_UNION", "LARP_OPT_FLIGHT_INDEX",
+    "LARP_OPT_STAGE_LIVE_BITS", "LARP_OPT_HEAP_SLOT_UNION", "LARP_OPT_DYNAMIC_BLOCKS",
+    "LARP_OPT_VIEW_CACHE_512", "LARP_OPT_VIEW_READ_SHARED", "LARP_OPT_VIEW_INTERN_L1",
     "LARP_OPT_PSO_L1", "LARP_OPT_FIXED_REPLAY", "LARP_OPT_FEED_KEEP_UPLOAD",
     "LARP_OPT_SHADOW_AVX2", "LARP_OPT_THIN_REPLAY",
     "LARP_XMEM_LAZY_COMMIT", "LARP_XMEM_AUDIT", "LARP_OPT_LAYOUT_REUSE",
@@ -68,6 +73,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_SNAPSHOT_PACK", "LARP_OPT_EXACT_BATCH", "LARP_OPT_CARD_INDEX", "LARP_OPT_SUBRENDER_BALANCE",
     "LARP_OPT_FENCE_BACKOFF",
     "LARP_OPT_SMART_MIP_STREAM", "LARP_OPT_LIVE_PSO_PRIO", "LARP_OPT_RAIN_RESTORE",
+    "LARP_OPT_THIN_PLAN_PREALLOC", "LARP_OPT_THIN_POLL_BITMASK",
     "LARP_SNAPSHOT_SCATTER",
     "LARP_QUEUE_COALESCE",
     "LARP_CACHE_GC",
@@ -232,7 +238,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DRIVER_CACHE_TRIM", "LARP_DRIVER_CACHE_WARM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     // Resource placement and which thread records the same command lists.
-    "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
+    "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE", "LARP_OPT_COPY_SLAB_TRIM",
     "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
     // How the card's use is counted (`crate::cardpages`).
     "LARP_CARD_PAGES",
@@ -1659,7 +1665,8 @@ mod tests {
             "LARP_OPT_TABLE_MASK", "LARP_OPT_REFRESH_L1", "LARP_OPT_THIN_CLAIM",
             "LARP_OPT_SNAPSHOT_PACK", "LARP_OPT_EXACT_BATCH", "LARP_OPT_CARD_INDEX", "LARP_OPT_SUBRENDER_BALANCE",
             "LARP_OPT_FENCE_BACKOFF",
-            "LARP_OPT_SMART_MIP_STREAM", "LARP_OPT_LIVE_PSO_PRIO", "LARP_OPT_RAIN_RESTORE",
+            "LARP_OPT_SMART_MIP_STREAM", "LARP_OPT_LIVE_PSO_PRIO", "LARP_OPT_RAIN_RESTORE", "LARP_OPT_COPY_SLAB_TRIM",
+            "LARP_OPT_THIN_PLAN_PREALLOC", "LARP_OPT_THIN_POLL_BITMASK",
             "LARP_STREAM_BURST", "LARP_DSTORAGE_PRESSURE_CACHE", "LARP_BIND_PLAN",
             "LARP_CARD_BEFORE_CACHE", "LARP_MIP_EARLY", "LARP_PSO_FIRST_BIND_LOCK",
         ] {
@@ -1728,6 +1735,75 @@ mod tests {
                 changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
+        }
+    }
+
+    #[test]
+    fn v11_cpu_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let mut combined = base.clone();
+        for key in [
+            "LARP_OPT_RESOURCE_READ_SHARED", "LARP_OPT_RESOURCE_BORROW", "LARP_OPT_HOST_VIEW_L1",
+            "LARP_OPT_REFRESH_BATCH_L1", "LARP_OPT_TOUCH_STREAM_MERGE",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                assert!(!affects_blobs(OsStr::new(&spelling)));
+                for value in ["0", "1", "off", "false"] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
+            combined.env.extend(blob_env([(OsString::from(key), OsString::from("1"))].into_iter()));
+        }
+        assert_eq!(base.identity(), combined.identity());
+    }
+
+    #[test]
+    fn v10_cpu_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let mut combined = base.clone();
+        for key in [
+            "LARP_OPT_WATCH_BATCH", "LARP_OPT_SNAPSHOT_UNION", "LARP_OPT_FLIGHT_INDEX",
+            "LARP_OPT_STAGE_LIVE_BITS", "LARP_OPT_HEAP_SLOT_UNION", "LARP_OPT_DYNAMIC_BLOCKS",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                assert!(!affects_blobs(OsStr::new(&spelling)));
+                for value in ["0", "1", "off", "false"] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
+            combined.env.extend(blob_env([(OsString::from(key), OsString::from("1"))].into_iter()));
+        }
+        assert_eq!(base.identity(), combined.identity());
+    }
+
+    #[test]
+    fn v9_cpu_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_OPT_VIEW_CACHE_512", "LARP_OPT_VIEW_READ_SHARED", "LARP_OPT_VIEW_INTERN_L1"] {
+            assert!(RUNTIME_ONLY.contains(&key));
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                assert!(!affects_blobs(OsStr::new(&spelling)));
+                for value in ["0", "1", "off", "false", "no"] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
             }
         }
     }

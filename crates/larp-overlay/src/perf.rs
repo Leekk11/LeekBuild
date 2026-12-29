@@ -13,7 +13,7 @@ use layout::Layout;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PerfView {
-    /// The version of the `vodka.exe` that runs.
+    /// The version of the `leek_build.exe` that runs.
     pub version: String,
     /// The title's own frames a second, over the last second.
     pub fps: Option<f32>,
@@ -29,6 +29,19 @@ pub struct PerfView {
     pub limiter: Option<Limiter>,
     /// Everything else; `None` draws the compact panel.
     pub full: Option<Box<Full>>,
+    /// Streamer-friendly single-line panel requested by the F9 cycle.
+    pub compact: bool,
+    /// The current limiting resource, calculated from the already sampled metrics.
+    pub bottleneck: Option<Bottleneck>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bottleneck {
+    Cpu,
+    Gpu,
+    Vram,
+    Ram,
+    Pso,
 }
 
 /// The last minute's slowest frames, as frame times.
@@ -206,6 +219,35 @@ mod tests {
     }
 
     #[test]
+    fn compact_mode_is_a_single_streamer_badge() {
+        let view = PerfView {
+            compact: true,
+            fps: Some(60.0),
+            lows: Some(Lows { one_percent_ms: 24.0, tenth_percent_ms: 30.0, longest_ms: 40.0 }),
+            bottleneck: Some(Bottleneck::Cpu),
+            ..Default::default()
+        };
+        let layout = Layout::new(&view);
+        assert_eq!(layout.size, Size::new(430.0, 54.0));
+        assert!(matches!(layout.blocks.as_slice(), [(_, Block::Compact(_))]));
+        check_size(&view, 1.0);
+    }
+
+    #[test]
+    fn full_mode_renders_bottleneck_line_when_present() {
+        let mut view = PerfView {
+            fps: Some(45.0),
+            full: Some(Box::new(Full { gpu_percent: Some(96.0), ..Full::default() })),
+            ..Default::default()
+        };
+        let base_h = Layout::new(&view).size.height;
+        view.bottleneck = Some(Bottleneck::Gpu);
+        let with_b = Layout::new(&view);
+        assert!(with_b.size.height > base_h);
+        check_size(&view, 1.0);
+    }
+
+    #[test]
     fn extremes_and_long_text_render() {
         let long = "A very long name × ".repeat(20);
         let v = PerfView {
@@ -229,6 +271,7 @@ mod tests {
                 pipelines: Pipelines { ready: u64::MAX, making: u64::MAX, queued: u64::MAX },
                 ..Full::default()
             })),
+            ..PerfView::default()
         };
         check_size(&v, 1.0);
     }

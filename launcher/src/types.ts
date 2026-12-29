@@ -52,6 +52,7 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean
+  perfOverlayMode: 'full' | 'simple' | 'compact'
   hidePipelineBanner: boolean
   autoMinimize: boolean
   autoRuntimes: boolean
@@ -74,6 +75,62 @@ export interface LaunchOptions {
   useMfgUnlocker: boolean
   mfgUnlocker: string
   nomesh: boolean
+  lazyCommit: boolean
+  copySlabTrim: boolean
+  smartMipStream: boolean
+  subrenderBalance: boolean
+  inlineBindV2: boolean
+  skipTaskYield: boolean
+  dynamicBlocks: boolean
+  hitchDetail: boolean
+}
+
+export interface DoctorRecommendation {
+  id: string
+  title: string
+  detail: string
+  action: string | null
+  actionLabel: string | null
+}
+
+export interface SessionReport {
+  found: boolean
+  version: string | null
+  console: string | null
+  resolution: string | null
+  gameplaySeconds: number
+  fpsMin: number | null
+  fpsP10: number | null
+  fpsP50: number | null
+  fpsMean: number | null
+  fpsP90: number | null
+  fpsMax: number | null
+  frameMsMed: number | null
+  frameMsP95: number | null
+  frameMsP99: number | null
+  hitches: number
+  hitchesPerMin: number | null
+  dominantHitch: string | null
+  prepMedMs: number | null
+  thinMedMs: number | null
+  maxRamMb: number | null
+  minCommitFreeMb: number | null
+  lazySavedMb: number | null
+  copiesMb: number | null
+  evictedMb: number | null
+  errors: number
+  lastError: string | null
+  bottleneck: 'none' | 'ok' | 'cpu' | 'gpu' | 'ram' | 'vram' | 'pso' | 'crash'
+  summary: string
+  recommendations: DoctorRecommendation[]
+}
+
+export interface ShaderCacheResetResult {
+  cleared: boolean
+  activeDir: string
+  backupDir: string | null
+  movedBytes: number
+  movedFiles: number
 }
 
 export interface Theme {

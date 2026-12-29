@@ -17,6 +17,7 @@ import {
   type Paths,
   type RuntimeProgress,
   type SaveSource,
+  type SessionReport,
   type SettingsTab,
   type SetupCheck,
   type Tab,
@@ -122,6 +123,10 @@ class LauncherState {
   passedChecksOpen = false
   setupBusy: string | null = null
   setupResults: Record<string, string> = {}
+  doctorReport: SessionReport | undefined
+  doctorLoading = false
+  doctorRequested = false
+  cacheResetBusy = false
   saveOverview?: {
     dataDir: string
     current?: CurrentSaves

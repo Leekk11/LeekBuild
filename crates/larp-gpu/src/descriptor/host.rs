@@ -58,7 +58,7 @@ impl KeptResource {
 /// first bind is recorded. Only live primary depth views need a second
 /// twin. A missing description selects plane zero.
 pub(crate) fn has_registered_depth_plane_uav(resource: usize) -> bool {
-    let views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = super::read_views(super::view_read_shared());
     views.by_resource.get(&resource).is_some_and(|indices| {
         indices.iter().any(|&i| {
             let view = &views.list[i as usize].0;
@@ -388,8 +388,13 @@ impl AtomicChangeSet {
     }
 
     fn drain(&self) -> Vec<u32> {
-        use std::sync::atomic::Ordering;
         let mut out = Vec::new();
+        self.drain_words(|word, bits| append_slots(&mut out, word, bits));
+        out
+    }
+
+    fn drain_words(&self, mut take: impl FnMut(usize, u64)) {
+        use std::sync::atomic::Ordering;
         for (sw, summary_word) in self.summary.iter().enumerate() {
             if summary_word.load(Ordering::Acquire) == 0 {
                 continue;
@@ -400,22 +405,88 @@ impl AtomicChangeSet {
                 let bit = sm.trailing_zeros() as usize;
                 sm &= sm - 1;
                 let word_idx = word_base + bit;
-                let mut bits = self.bits[word_idx].swap(0, Ordering::SeqCst);
-                let slot_base = (word_idx as u32) << 6;
-                while bits != 0 {
-                    let b = bits.trailing_zeros();
-                    bits &= bits - 1;
-                    out.push(slot_base + b);
-                }
+                take(word_idx, self.bits[word_idx].swap(0, Ordering::SeqCst));
             }
         }
-        out
     }
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.bits.iter().all(|w| w.load(std::sync::atomic::Ordering::Acquire) == 0)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn check_warp_dynamic() {
+    let mut wrapper = crate::descriptor::test_view_heap();
+    let heap = wrapper.host().expect("WARP view heap");
+    let free = || heap.next.lock().unwrap().free;
+    let before = free();
+    let grants = crate::draw::warp_list_grants(heap);
+    let mut sorted: Vec<_> = grants.iter().flatten().copied().collect();
+    sorted.sort_unstable_by_key(|r| r.1);
+    assert!(sorted.windows(2).all(|p| p[0].1 + p[0].2 <= p[1].1));
+    let allocated = before - free();
+    assert_eq!(allocated, sorted.iter().map(|r| r.2).sum::<u32>());
+    let buffer = heap.strides_buffer().expect("view strides");
+    for ranges in &grants {
+        let (_, first, n) = *ranges.last().unwrap();
+        let last = first + n - 1;
+        assert!(heap.raw_at(first, buffer, 0, 16));
+        assert!(heap.raw_at(last, buffer, 16, 16));
+        assert!(heap.kept[first as usize].lock().unwrap().is_some());
+        assert!(heap.kept[last as usize].lock().unwrap().is_some());
+        heap.release_batch(ranges);
+        assert!(heap.kept[first as usize].lock().unwrap().is_none());
+        assert!(heap.kept[last as usize].lock().unwrap().is_none());
+    }
+    assert_eq!(before, free());
+    assert!(heap.kept_dynamic.iter().all(|w| w.load(std::sync::atomic::Ordering::Acquire) == 0));
+    eprintln!("V10 WARP dynamic grants={} released={allocated} free={before}", sorted.len());
+    crate::draw::warp_dynamic_replacement(&mut wrapper);
+}
+
+fn append_slots(out: &mut Vec<u32>, word: usize, mut bits: u64) {
+    while bits != 0 {
+        out.push((word as u32) * 64 + bits.trailing_zeros());
+        bits &= bits - 1;
+    }
+}
+
+pub(crate) fn heap_slot_union() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_HEAP_SLOT_UNION"))
+}
+
+// Same ordering as the old full pass: drain changes first, then sample
+// membership. A concurrent rewrite after the drain stays pending. Include
+// even removed slots that still have picks, so their spans are revoked.
+fn full_pass_slots(
+    changed: &AtomicChangeSet,
+    buffers: &AtomicSlotSet,
+    previous: impl Iterator<Item = u32>,
+    mut sort_key: impl FnMut(&u32) -> u32,
+) -> Vec<u32> {
+    if !heap_slot_union() {
+        let mut slots = changed.drain();
+        slots.extend(buffers.collect_all());
+        slots.extend(previous);
+        slots.sort_unstable_by_key(&mut sort_key);
+        slots.dedup();
+        return slots;
+    }
+    debug_assert_eq!(changed.len, buffers.len);
+    let mut union = vec![0u64; buffers.bits.len()];
+    changed.drain_words(|word, bits| union[word] = bits);
+    for slot in previous {
+        union[slot as usize / 64] |= 1 << (slot % 64);
+    }
+    let mut out = Vec::new();
+    for (word, bits) in union.into_iter().enumerate() {
+        let live = buffers.bits[word].load(std::sync::atomic::Ordering::Acquire);
+        append_slots(&mut out, word, bits | live);
+    }
+    out
 }
 
 /// `buffer` names the maker of a live buffer, or is None for a removal.
@@ -1545,6 +1616,18 @@ impl DynamicSlots {
         slots
     }
 
+    // Opt in only for busy lists on a roomy heap. A speculative failure
+    // must not suppress a smaller normal batch, even under fragmentation.
+    fn list_batch(&mut self, n: u32, preferred: u32, busy: bool) -> Option<(u32, u32)> {
+        if busy && self.free > self.len / 4 * 3 && n <= 16 && n <= preferred / 2 {
+            let block = if preferred <= 16 { 256 } else { 512 };
+            if let Some(first) = self.take(block) {
+                return Some((first as u32, block as u32));
+            }
+        }
+        self.take_batch(n, preferred)
+    }
+
     fn take_batch(&mut self, n: u32, preferred: u32) -> Option<(u32, u32)> {
         let batch = batch_size(n, preferred, self.free, self.len);
         if batch > n
@@ -1733,12 +1816,12 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
-        self.dynamic_batch(n, n).map(|(first, _)| first)
+        self.dynamic_batch(n, n, false).map(|(first, _)| first)
     }
 
     /// Acquire one contiguous range. A failed speculative batch isn't a dropped
     /// draw. Retry the exact request under the same allocator lock.
-    pub(crate) fn dynamic_batch(&self, n: u32, preferred: u32) -> Option<(u32, u32)> {
+    pub(crate) fn dynamic_batch(&self, n: u32, preferred: u32, busy: bool) -> Option<(u32, u32)> {
         let _zone = larp_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
@@ -1748,7 +1831,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = guard.take_batch(n, preferred);
+        let taken = guard.list_batch(n, preferred, busy);
         let free = guard.free;
         let used = guard.len - free;
         let new_peak = used > guard.peak;
@@ -2086,9 +2169,8 @@ impl HostHeap {
         self.keep(index, stand_in);
     }
 
-    /// The title slots that hold buffer views.
-    pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        self.buffers.collect_all()
+    pub(crate) fn full_pass_slots(&self, previous: impl Iterator<Item = u32>) -> Vec<u32> {
+        full_pass_slots(&self.changed, &self.buffers, previous, |&i| i)
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
@@ -6324,7 +6406,7 @@ mod tests {
             return;
         }
         let slot = WriteReady::default();
-        let [i, generation] = VIEWS.lock().unwrap().entry(View::Unordered(100, 200, None));
+        let [i, generation] = VIEWS.write().unwrap().entry(View::Unordered(100, 200, None));
         assert!(has_registered_depth_plane_uav(100));
         assert!(!has_registered_depth_plane_uav(200));
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -6354,7 +6436,7 @@ mod tests {
             }
             start.wait();
             forget(200);
-            let [new_i, next] = VIEWS.lock().unwrap().entry(View::Shader(300, None));
+            let [new_i, next] = VIEWS.write().unwrap().entry(View::Shader(300, None));
             assert!(!has_registered_depth_plane_uav(100));
             assert!(!has_registered_depth_plane_uav(300));
             start.wait();
@@ -6366,7 +6448,7 @@ mod tests {
             forget(300);
             assert!(!view_alive(new_i, next));
         });
-        let mut views = VIEWS.lock().unwrap();
+        let mut views = VIEWS.write().unwrap();
         let [old, v] = views.entry_kept(View::Constant(16, 16), 1);
         assert_eq!(view_alive(old, v), fast_write_enabled());
         views.entry_kept(View::Constant(32, 16), 1);
@@ -7088,6 +7170,24 @@ mod tests {
     }
 
     #[test]
+    fn v10_dynamic_blocks_fall_back_under_pressure_and_fragmentation() {
+        let mut slots = DynamicSlots::new(4096, 1024);
+        assert_eq!(slots.list_batch(1, 16, true), Some((1024, 16)));
+        let mut slots = DynamicSlots::new(4096, 1);
+        assert_eq!(slots.list_batch(1, 16, false), Some((1, 16)));
+        assert_eq!(slots.list_batch(1, 16, true), Some((17, 256)));
+        assert_eq!(slots.list_batch(8, 64, true), Some((273, 512)));
+        assert_eq!(slots.list_batch(48, 64, true), Some((785, 48)));
+        let mut slots = DynamicSlots::new(4096, 0);
+        for at in (0..4096).step_by(128) {
+            slots.set_range(at, 1);
+            slots.free -= 1;
+        }
+        assert_eq!(slots.list_batch(8, 64, true), Some((1, 64)));
+        assert_eq!(slots.list_batch(1, 16, true), Some((65, 16)));
+    }
+
+    #[test]
     fn dynamic_slots_single_and_runs_across_words() {
         let mut s = DynamicSlots::new(130, 2);
         // Fixed slots 0..2 are reserved; first allocation starts at 2.
@@ -7142,6 +7242,37 @@ mod tests {
         assert_eq!(s.take(10), Some(60));
         assert_eq!(s.next, 70);
         assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn v10_heap_union_keeps_removed_slots_and_concurrent_rewrites() {
+        let mut keys = 0usize;
+        for len in [0, 1, 63, 64, 65, 4097, 83_003] {
+            let buffers = AtomicSlotSet::new(len);
+            let changed = AtomicChangeSet::new(len);
+            let mut old = Vec::new();
+            for i in 0..len {
+                if i % 3 != 0 { buffers.insert(i); }
+                if i % 5 != 0 { changed.insert(i); }
+                if i % 7 != 0 { old.push(i); }
+            }
+            // Both branches consume previous after the atomic drain. Race
+            // a new write to an already-drained slot at this exact boundary.
+            let previous = old.into_iter().rev().inspect(|&i| {
+                if i == 1 { changed.insert(1); }
+            });
+            let slots = full_pass_slots(&changed, &buffers, previous, |&i| {
+                keys += 1;
+                i
+            });
+            assert_eq!(slots, (0..len).filter(|i| i % 105 != 0).collect::<Vec<_>>());
+            if len > 1 {
+                assert_eq!(changed.drain(), [1]);
+            }
+            assert!(changed.is_empty());
+        }
+        assert_eq!(keys == 0, heap_slot_union());
+        eprintln!("V10 heap full pass sort key calls={keys}");
     }
 
     #[test]

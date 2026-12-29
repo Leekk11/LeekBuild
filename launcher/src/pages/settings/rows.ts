@@ -8,7 +8,7 @@ import { LAUNCHER_LANGUAGES, t } from '../../i18n'
 import {
   PALETTE_PRESETS, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
 } from '../../palette'
-import { isNvidiaGpu, renderFieldByKey, renderLaunchFieldRow, renderPathSettingRow, tx } from '../../render'
+import { isBusyProcess, isNvidiaGpu, renderFieldByKey, renderLaunchFieldRow, renderPathSettingRow, tx } from '../../render'
 import { renderUiScaleControl } from '../../scale'
 import { state } from '../../state'
 import { esc } from '../../ui'
@@ -105,6 +105,17 @@ function fields(keys: string[], filtering = false): string {
       case 'preset': return renderPresetRow()
       case 'console': return renderLaunchFieldRow(consoleField, renderConsoleProfileControl())
       case 'experimental': return renderSubviewLink('experimental')
+      case 'shaderCacheReset': return `<div class="setting-row" data-row-key="shaderCacheReset">
+        <div class="setting-info">
+          <div class="setting-label-row">
+            <span class="setting-label">${tx('Shader cache reset (with backup)')}</span>
+          </div>
+          <p class="setting-desc">${tx('Safely moves the active shader cache to a timestamped backup folder. Fixes 0% startup stalls without deleting your previous cache.')}</p>
+        </div>
+        <div class="setting-control-cell">
+          <button type="button" class="btn sm" data-action="reset-shader-cache"${state.cacheResetBusy || state.starting || isBusyProcess() ? ' disabled' : ''}>${icons.revert}<span>${state.cacheResetBusy ? tx('Resetting…') : tx('Reset shader cache')}</span></button>
+        </div>
+      </div>`
       case 'shaderReplace': return renderPathSettingRow('shaderReplace')
       case 'driverProfile': return state.boot?.platform?.profile !== false && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
         <div class="setting-info">

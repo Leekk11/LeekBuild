@@ -20,6 +20,8 @@ use crate::object::{
 
 mod idle;
 mod texture_at_cache;
+mod read_registry;
+use read_registry::ReadRegistry;
 
 pub(crate) use idle::{idle_low, priority_counts, residency_tick};
 
@@ -1715,26 +1717,40 @@ struct Textures {
     anchors: std::collections::BTreeMap<u64, usize>,
 }
 
-static TEXTURES: Mutex<Textures> = Mutex::new(Textures {
+static TEXTURES: std::sync::LazyLock<ReadRegistry<Textures>> = std::sync::LazyLock::new(|| ReadRegistry::new(Textures {
     objects: std::collections::BTreeSet::new(),
     anchors: std::collections::BTreeMap::new(),
-});
+}, resource_read_shared()));
 
 fn drop_evict() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     crate::perf_flags::env_bool(&ON, "LARP_PLACED_DROP_EVICT", "evict views at the last texture release")
 }
 
-fn textures() -> std::sync::MutexGuard<'static, Textures> {
-    TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+fn textures() -> read_registry::ReadGuard<'static, Textures> {
+    TEXTURES.read()
+}
+
+fn resource_read_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::env_default_on(
+        "LARP_OPT_RESOURCE_READ_SHARED", "shared reads of live texture registries",
+    ))
+}
+
+pub(crate) fn resource_borrow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::env_default_on(
+        "LARP_OPT_RESOURCE_BORROW", "borrow an already made host resource",
+    ))
 }
 
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: std::sync::LazyLock<ReadRegistry<std::collections::BTreeMap<u64, usize>>> =
+    std::sync::LazyLock::new(|| ReadRegistry::new(std::collections::BTreeMap::new(), resource_read_shared()));
 
 /// A placed target may still be registered while a fence or staged view
 /// holds it. Only the current mapping can answer a new alias or cast query.
@@ -1784,7 +1800,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS_AT.read();
     let (other, pin) = current_target(&targets, r.data() as u64)?;
     let matches = same_shape(&resource(other).desc, &r.desc);
     drop(targets);
@@ -1855,7 +1871,7 @@ pub(crate) fn cast_at(
     let placed; // Keep a placed target through hosted, dropping outside TARGETS_AT.
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read();
         let (written, pin) = current_target(&targets, address)?;
         placed = pin;
         let w = &resource(written).desc;
@@ -2622,6 +2638,15 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
+    if resource_borrow() {
+        let r = resource(this);
+        if r.desc.dimension == BUFFER { return None; }
+        if let Some((host, _)) = r.host.made.get() {
+            // The resource owns this immutable OnceLock until its final release.
+            // The caller already requires that same lifetime for the returned borrow.
+            return Some(&host.texture);
+        }
+    }
     let (host, _) = hosted(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that).
@@ -3145,7 +3170,7 @@ fn register_resource(resource: Box<Resource>, iid: *const Iid, out: *mut This) -
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         let anchor = !resource.host.placed.load(Ordering::Relaxed) && drop_evict();
         {
-            let mut all = textures();
+            let mut all = TEXTURES.write();
             all.objects.insert(at);
             if anchor {
                 *all.anchors.entry(resource.data() as u64).or_default() += 1;
@@ -3155,8 +3180,7 @@ fn register_resource(resource: Box<Resource>, iid: *const Iid, out: *mut This) -
         // the identity visible to current_target.
         if !fills(&desc) && !resource.host.placed.load(Ordering::Relaxed) {
             TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .write()
                 .insert(resource.data() as u64, at);
             object_changed(resource.data() as u64);
         }
@@ -3218,7 +3242,7 @@ impl Drop for Resource {
             // is always innermost and only tombstones and transfers entries.
             let mut batch = None;
             {
-                let mut all = textures();
+                let mut all = TEXTURES.write();
                 if all.objects.remove(&(std::ptr::from_ref(self) as usize))
                     && !self.host.placed.load(Ordering::Relaxed)
                     && let std::collections::btree_map::Entry::Occupied(mut n) = all.anchors.entry(self.data() as u64)
@@ -3232,7 +3256,7 @@ impl Drop for Resource {
             }
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write();
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
@@ -3245,7 +3269,7 @@ impl Drop for Resource {
                 && self.desc.dimension != BUFFER
                 && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
             {
-                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut addressed = ADDRESSED.write();
                 if let Some(objects) = addressed.get_mut(&(at as u64)) {
                     let this = std::ptr::from_ref::<Resource>(self) as usize;
                     objects.retain(|&o| o != this);
@@ -3506,7 +3530,7 @@ pub(crate) extern "system" fn create_at_address(
     if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
-        ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
+        ADDRESSED.write().entry(address).or_default().push(object);
         object_changed(address);
         evented_from_creation(object as This, Creation::Address);
     }
@@ -3581,8 +3605,8 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
 /// Texture objects the title created at an address of its own
 /// ([`create_at_address`]), by address while they live. A texture leaves
 /// the table before it is freed.
-static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static ADDRESSED: std::sync::LazyLock<ReadRegistry<std::collections::BTreeMap<u64, Vec<usize>>>> =
+    std::sync::LazyLock::new(|| ReadRegistry::new(std::collections::BTreeMap::new(), resource_read_shared()));
 
 /// A title texture whose memory starts at an address ([`with_textures_at`]).
 pub(crate) struct AtAddress {
@@ -3616,7 +3640,7 @@ pub(crate) fn with_textures_at<T>(address: u64, feed: impl FnOnce(Vec<AtAddress>
         .filter_map(|entry| entry.get().map(|p| at(p, true)))
         .collect();
     // Under the table's lock: a texture leaves it before it is freed.
-    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+    let addressed = ADDRESSED.read();
     found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
     drop(addressed);
     found.retain(|t| fills(&t.desc));
@@ -3630,15 +3654,14 @@ pub(crate) fn with_textures_at<T>(address: u64, feed: impl FnOnce(Vec<AtAddress>
 /// object's (`crate::texevents`).
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
     let target = {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read();
         current_target(&targets, address)
     };
     if target.is_some() {
         return Some(ObjectAt::HostWritten);
     }
     ADDRESSED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .read()
         .contains_key(&address)
         .then_some(ObjectAt::Created)
 }
@@ -3697,7 +3720,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         }
     }
     {
-        let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        let addressed = ADDRESSED.read();
         for &o in addressed.get(&address).into_iter().flatten().filter(|&&o| Some(o as This) != viewed) {
             let _ = write!(out, "; object {}", one(o as This));
         }
@@ -3827,7 +3850,7 @@ impl Placed {
             // Only the initializing thread publishes, after get_or_init has
             // completed. Recheck under the target lock: an unmap during make
             // must not overwrite a newer target at the same address.
-            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            let mut targets = TARGETS_AT.write();
             if self.live() {
                 targets.insert(address, object);
                 drop(targets);
@@ -4180,8 +4203,7 @@ fn make_placed(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that object's events put there: so does this texture's host copy.
     if fills(&d) {
         let covered = ADDRESSED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .read()
             .get(&address)
             .into_iter()
             .flatten()
@@ -4412,6 +4434,53 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+pub(crate) fn check_warp_v11_borrow() {
+    use windows::core::Interface;
+    let memory = vec![0u8; 65536];
+    let held = placed_unmap_tests::anchor(memory.as_ptr() as u64);
+    let this = held.get();
+    assert!(resource(this).host.made.get().is_none());
+    let texture = host_resource(this).expect("cold host resource creation").as_raw() as usize;
+    let (copy, _) = resource(this).host.made.get().unwrap();
+    let count = Arc::strong_count(copy);
+    let raw = this as usize;
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(move || {
+                for _ in 0..2731 * 8 {
+                    assert_eq!(host_resource(raw as This).unwrap().as_raw() as usize, texture);
+                }
+            });
+        }
+    });
+    assert_eq!(Arc::strong_count(copy), count);
+    crate::draw::check_warp_v11_typed(this);
+    assert!(host_resource(std::ptr::null()).is_none());
+    // Even an anomalous populated made field must not turn a buffer into a texture.
+    let mut desc = resource(this).desc;
+    desc.dimension = BUFFER;
+    let buffer = new_resource(desc, resource(this).heap, 0, Backing::Address(std::ptr::null_mut()), 0, std::ptr::null(), &[]);
+    buffer.host.made.set((copy.clone(), None)).ok().unwrap();
+    let buffer_this = std::ptr::from_ref(buffer.as_ref()).cast();
+    assert!(host_resource(buffer_this).is_none());
+    eprintln!("V11 WARP host resource: cold create, six readers, 131088 identical pointers, Arc count {count}");
+}
+
+#[cfg(test)]
+mod v11_tests {
+    use super::*;
+
+    #[test]
+    fn v11_resource_switches_are_independent() {
+        crate::perf_flags::check_default_on(
+            "resource::v11_tests::v11_resource_switches_are_independent",
+            ["LARP_OPT_RESOURCE_READ_SHARED", "LARP_OPT_RESOURCE_BORROW"],
+            || [resource_read_shared(), resource_borrow()],
+        );
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod placed_unmap_tests {
@@ -4679,7 +4748,7 @@ pub(crate) mod placed_unmap_tests {
         let fresh = texture_at_table(at, &target).unwrap();
         assert!(!old.initialize(at, || panic!("evicted entry attempted creation")));
         assert!(old.get().is_none());
-        assert_eq!(TARGETS_AT.lock().unwrap().get(&at).copied(), fresh.get().map(|p| p as usize));
+        assert_eq!(TARGETS_AT.read().get(&at).copied(), fresh.get().map(|p| p as usize));
         drop(fresh);
         cleanup(at);
     }
@@ -4700,7 +4769,7 @@ pub(crate) mod placed_unmap_tests {
             late
         }));
         let fresh = texture_at_table(at, &target).unwrap();
-        assert_eq!(TARGETS_AT.lock().unwrap().get(&at).copied(), fresh.get().map(|p| p as usize));
+        assert_eq!(TARGETS_AT.read().get(&at).copied(), fresh.get().map(|p| p as usize));
         drop(old);
         drop(fresh);
         cleanup(at);

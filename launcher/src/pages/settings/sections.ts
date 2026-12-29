@@ -21,7 +21,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
   display: [
     ['Screen', ['display_mode', 'aspectRatio', 'resolution', 'ultrawide', 'noLetterbox', 'vsync', 'frame_rate', 'frame_pacing']],
     ['Brightness and HDR', ['gamma', 'hdr', 'hdr_peak_brightness', 'hdr_paper_white', 'hdr_black_level', 'hdr_brightness']],
-    ['Overlays', ['perfOverlay', 'panel_scale', 'panel_key', 'perf_alerts', 'hidePipelineBanner']],
+    ['Overlays', ['perfOverlay', 'perfOverlayMode', 'panel_mode', 'panel_scale', 'panel_key', 'perf_alerts', 'hidePipelineBanner']],
   ],
   controls: [
     ['Mouse', ['nativeAim', 'aimSensitivity', 'sensitivity', 'invertY', 'menuMouse', 'wheelWeaponSwitch']],
@@ -41,10 +41,10 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
   ],
   advanced: [
     ['Rendering', ['dlssPreset', 'dlssInt8', 'frame_warp_reach', 'scaling_mode', 'taa', 'motion_blur_scale', 'motion_blur_limit']],
-    ['Performance', ['asyncCompute', 'subrenderWorkers', 'prepareMode', 'lazyPipelines', 'gpuCrashDiagnostics']],
-    ['Memory', ['cardBudget', 'streamBudget', 'keptMipsMb', 'mipBias', 'dstorageCacheGb']],
+    ['Performance', ['asyncCompute', 'smartMipStream', 'inlineBindV2', 'skipTaskYield', 'dynamicBlocks', 'subrenderBalance', 'subrenderWorkers', 'prepareMode', 'lazyPipelines', 'hitchDetail', 'gpuCrashDiagnostics']],
+    ['Memory', ['lazyCommit', 'copySlabTrim', 'cardBudget', 'streamBudget', 'keptMipsMb', 'mipBias', 'dstorageCacheGb']],
     ['Presentation', ['allowTearing', 'sync_interval']],
-    ['Overrides', ['experimental', 'mfgUnlocker', 'shaderReplace', 'driverProfile']],
+    ['Overrides', ['experimental', 'shaderCacheReset', 'mfgUnlocker', 'shaderReplace', 'driverProfile']],
   ],
 }
 

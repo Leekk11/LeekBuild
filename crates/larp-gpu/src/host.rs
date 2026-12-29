@@ -28,6 +28,7 @@ pub(crate) mod cardwait;
 pub(crate) mod hitch_detail;
 pub(crate) mod mip_early;
 mod sweepfree;
+mod refresh_index;
 mod vblanks;
 pub(crate) mod sendprep;
 
@@ -10866,8 +10867,20 @@ enum TouchRanges {
     Many(Vec<(usize, usize)>),
 }
 
+fn touch_stream_merge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::env_default_on(
+        "LARP_OPT_TOUCH_STREAM_MERGE", "merge adjacent touch intervals while gathering",
+    ))
+}
+
 impl TouchRanges {
-    fn push(&mut self, (from, to): (usize, usize)) {
+    #[cfg(test)]
+    fn push(&mut self, range: (usize, usize)) {
+        self.push_with(range, touch_stream_merge());
+    }
+
+    fn push_with(&mut self, (from, to): (usize, usize), merge: bool) {
         match self {
             Self::One((a, b)) if from <= *b && *a <= to => {
                 *a = (*a).min(from);
@@ -10878,7 +10891,16 @@ impl TouchRanges {
                 ranges.extend([*first, (from, to)]);
                 *self = Self::Many(ranges);
             }
-            Self::Many(ranges) => ranges.push((from, to)),
+            Self::Many(ranges) => {
+                if merge && let Some((a, b)) = ranges.last_mut()
+                    && from <= *b && *a <= to
+                {
+                    *a = (*a).min(from);
+                    *b = (*b).max(to);
+                } else {
+                    ranges.push((from, to));
+                }
+            }
         }
     }
 
@@ -10903,6 +10925,41 @@ impl std::ops::Deref for TouchRanges {
         match self {
             Self::One(range) => std::slice::from_ref(range),
             Self::Many(ranges) => ranges,
+        }
+    }
+}
+
+#[cfg(test)]
+mod v11_touch_tests {
+    use super::*;
+
+    #[test]
+    fn v11_touch_switch_is_independent() {
+        crate::perf_flags::check_default_on(
+            "host::v11_touch_tests::v11_touch_switch_is_independent",
+            ["LARP_OPT_TOUCH_STREAM_MERGE"], || [touch_stream_merge()],
+        );
+    }
+
+    #[test]
+    fn v11_touch_union_matches_sort_for_repeats_reverse_gaps_and_bridges() {
+        for lane in 0..6 {
+            let mut a = TouchRanges::One((0, 8));
+            let mut b = TouchRanges::One((0, 8));
+            let mut random = lane + 1u64;
+            for i in 0..16_384 {
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let from = if i % 3 == 0 { (random >> 32) as usize % 32768 } else { i / 4 * 32 };
+                let range = (from, from + (random as usize & 63));
+                a.push_with(range, false);
+                b.push_with(range, true);
+                if i % 257 == 0 {
+                    a.join(); b.join();
+                    assert_eq!(&*a, &*b, "lane {lane}, input {i}");
+                }
+            }
+            a.join(); b.join();
+            assert_eq!(&*a, &*b);
         }
     }
 }
@@ -10949,10 +11006,11 @@ impl Touch {
     fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
+        let stream_merge = touch_stream_merge();
         let add = |to: &mut FastMap<usize, TouchRanges>, shadow: usize, from: usize, end: usize| {
             use std::collections::hash_map::Entry;
             match to.entry(shadow) {
-                Entry::Occupied(mut e) => e.get_mut().push((from, end)),
+                Entry::Occupied(mut e) => e.get_mut().push_with((from, end), stream_merge),
                 Entry::Vacant(e) => {
                     e.insert(TouchRanges::One((from, end)));
                 }
@@ -11418,7 +11476,7 @@ impl ReadSettle {
             for step in &list.deferred().copies {
                 if before.is_none()
                     && let Some(item) = CardStep::of(0, 0, step)
-                    && blocked_by(&written, &by_copy, &[item], false).is_some()
+                    && blocked_by(&written, &by_copy, &[item], None).is_some()
                 {
                     before = Some(total);
                     read_first(step, &written, &by_copy);
@@ -11888,8 +11946,146 @@ struct RefreshSpan {
     stale: (usize, usize),
 }
 
+// Among intervals starting before the query ends, only the furthest end
+// and the furthest end from a *different owner* matter. Owner zero is a
+// real readback. The original owner-ordered array still defines copy order.
+#[derive(Clone, Copy, Default)]
+struct OwnerPrefix {
+    start: usize,
+    owner: usize,
+    end: usize,
+    other_end: usize,
+}
+
+#[derive(Default)]
+struct FlightIndex {
+    prefixes: Vec<OwnerPrefix>,
+    scanned: usize,
+    #[cfg(test)]
+    visits: usize,
+}
+
+impl FlightIndex {
+    fn reset(&mut self) {
+        self.prefixes.reuse();
+        self.scanned = 0;
+        #[cfg(test)]
+        { self.visits = 0; }
+    }
+
+    fn lookup(&mut self, writes: &[(usize, usize, usize)], to: usize) -> Option<OwnerPrefix> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if writes.len() < 64 || !*ON.get_or_init(|| opt_flag("LARP_OPT_FLIGHT_INDEX")) {
+            return None;
+        }
+        if self.prefixes.is_empty() {
+            // Count rows actually visited. Early hits may be cheaper than
+            // one full scan, even over thousands of steps.
+            if self.scanned < 16 * writes.len() {
+                return None;
+            }
+            self.prefixes.extend(writes.iter().map(|&(owner, start, end)| OwnerPrefix {
+                owner, start, end, other_end: 0,
+            }));
+            self.prefixes.sort_unstable_by_key(|r| r.start);
+            let mut best = OwnerPrefix::default();
+            for row in &mut self.prefixes {
+                if row.end >= best.end {
+                    if row.owner != best.owner {
+                        best.other_end = best.end;
+                    }
+                    best.end = row.end;
+                    best.owner = row.owner;
+                } else if row.owner != best.owner {
+                    best.other_end = best.other_end.max(row.end);
+                }
+                best.start = row.start;
+                *row = best;
+            }
+        }
+        let count = self.prefixes.partition_point(|r| {
+            #[cfg(test)]
+            { self.visits += 1; }
+            r.start < to
+        });
+        Some(if count == 0 { OwnerPrefix::default() } else { self.prefixes[count - 1] })
+    }
+
+    fn one_owner(&mut self, writes: &[(usize, usize, usize)], from: usize, to: usize) -> Option<usize> {
+        if let Some(r) = self.lookup(writes, to) {
+            return (r.end > from && r.other_end <= from).then_some(r.owner);
+        }
+        let mut rows = writes.iter();
+        let mut owners = rows.by_ref().filter(|&&(_, a, b)| a < to && from < b).map(|r| r.0);
+        let answer = owners.next().filter(|o| owners.all(|n| n == *o));
+        self.scanned += writes.len() - rows.len();
+        answer
+    }
+
+    fn other(&mut self, writes: &[(usize, usize, usize)], mine: usize, from: usize, to: usize) -> bool {
+        if let Some(r) = self.lookup(writes, to) {
+            return (if r.owner == mine { r.other_end } else { r.end }) > from;
+        }
+        let mut rows = writes.iter();
+        let hit = rows.any(|&(o, a, b)| o != mine && a < to && from < b);
+        self.scanned += writes.len() - rows.len();
+        hit
+    }
+}
+
+#[test]
+fn v10_flight_index_probes_aliases_readbacks_and_snapshot_replacement() {
+    let mut index = FlightIndex::default();
+    let mut writes: Vec<_> = (0..4096).map(|i| (i / 4, i * 16, i * 16 + 12)).collect();
+    for i in 0..4096 {
+        assert!(!index.other(&writes, i / 4, i * 16, i * 16 + 12));
+    }
+    let on = opt_flag("LARP_OPT_FLIGHT_INDEX");
+    assert_eq!(!index.prefixes.is_empty(), on);
+    let probes = index.scanned + index.visits;
+    if on {
+        assert_eq!(index.scanned, 16 * 4096);
+        assert!(probes <= 16 * 4096 + 4080 * 13);
+    } else {
+        assert_eq!(probes, 4096 * 4096);
+    }
+    eprintln!("V10 flight query probes={probes} built={}", index.prefixes.len());
+    index.reset();
+    for _ in 0..4096 {
+        assert!(index.other(&writes, 1, 0, 1));
+    }
+    assert_eq!(index.scanned, 4096);
+    assert_eq!(index.visits, 0);
+    assert!(index.prefixes.is_empty());
+    let mut seed = 0x7d13u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as usize
+    };
+    for count in [64, 17, 256, 91, 0, 2048] {
+        index.reset();
+        writes.clear();
+        for _ in 0..count {
+            let start = next() % 1024;
+            writes.push((next() % 13, start, start + next() % 81));
+        }
+        writes.extend([(0, 55, 96), (1, 55, 96), (1, 55, 88), (2, 96, usize::MAX)]);
+        for _ in 0..512 {
+            let from = next() % 1100;
+            let to = from + next() % 93;
+            let mine = next() % 13;
+            let mut owners = writes.iter().filter(|&&(_, a, b)| a < to && b > from).map(|r| r.0);
+            let any_other = owners.clone().any(|o| o != mine);
+            let one = owners.next().filter(|o| owners.all(|n| n == *o));
+            assert_eq!(index.one_owner(&writes, from, to), one);
+            assert_eq!(index.other(&writes, mine, from, to), any_other);
+        }
+    }
+}
+
 #[derive(Default)]
 struct SubmitCopies {
+    owners: FlightIndex,
     items: Vec<CardStep>,
     has_run: bool,
     // (list, from, to) for each shadow. Keep disjoint shader writes separate.
@@ -11953,12 +12149,17 @@ impl SubmitCopies {
         self.gpu_writes.reuse();
         self.written.clear();
         self.by_copy.clear();
+        self.owners.reset();
         self.spans.clear();
         self.by_shadow.reuse();
         self.writes.clear();
     }
 
     fn snapshot(&mut self, line: &Line) {
+        // The relay can land writes during a recheck. Do not retain any
+        // prefix of the old snapshot, or release scratch under LINE.
+        self.owners.prefixes.clear();
+        self.owners.scanned = 0;
         self.written.clone_from(&line.written);
         self.by_copy.clone_from(&line.by_copy);
     }
@@ -12007,12 +12208,12 @@ fn plan_cpu_fill(plan: &mut FastMap<usize, Planned>, step: &CardStep) {
 /// Which steps the card can do in queue order instead of settling the flights.
 fn plan_card_order(
     runs: &[&HostList],
-    copies: &SubmitCopies,
+    copies: &mut SubmitCopies,
     owners: &FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
 ) {
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
-    let SubmitCopies { items, written, by_copy, gpu_writes, .. } = copies;
+    let SubmitCopies { items, written, by_copy, gpu_writes, owners: index, .. } = copies;
     static INDEX: OnceLock<bool> = OnceLock::new();
     let indexed = *INDEX.get_or_init(|| crate::draw::opt_flag("LARP_OPT_CARD_INDEX"));
     let mut checks = CardStepIndex::new(items, indexed);
@@ -12025,11 +12226,6 @@ fn plan_card_order(
         let met = items.iter().filter(|t| t.kind == CardKind::Fill && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
-    let one_owner = |from: usize, to: usize| -> Option<usize> {
-        let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
-        let first = owners.next()?;
-        owners.all(|o| o == first).then_some(first)
-    };
     // (Not the fed heap: the layer puts no copy of its own into it.)
     let usable = |c: &crate::shadow::Shadow, from: usize, len: usize| {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
@@ -12055,7 +12251,7 @@ fn plan_card_order(
                 if !any_written(src, src + len) {
                     continue;
                 }
-                if let Some(owner) = one_owner(src, src + len)
+                if let Some(owner) = index.one_owner(by_copy, src, src + len)
                     && let Some(shadow) = crate::shadow::find(src as u64, len as u64)
                     && key(&shadow) == owner
                     && usable(&shadow, src, len)
@@ -12087,7 +12283,7 @@ fn plan_card_order(
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if index.other(by_copy, key(&source), src, src + len) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -12169,7 +12365,7 @@ fn plan_card_order(
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(written, by_copy, mine, from, to) {
+                if !any_written(from, to) || !index.other(by_copy, mine, from, to) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -12189,7 +12385,7 @@ fn plan_card_order(
                         if o == 0 {
                             return Err("a read-back writes those bytes");
                         }
-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
+                        if index.other(by_copy, o, a, b) {
                             return Err("two copies' shaders write the same bytes");
                         }
                         let source = owners.get(&o).cloned().ok_or("the writing flight is being landed")?;
@@ -12414,6 +12610,7 @@ fn blocked_by_steps(
     by_copy: &[(usize, usize, usize)],
     items: &[CardStep],
     planned: &FastMap<usize, Planned>,
+    mut index: Option<&mut FlightIndex>,
 ) -> Option<(usize, Option<usize>)> {
     if written.is_empty() {
         return None;
@@ -12433,7 +12630,10 @@ fn blocked_by_steps(
             CardKind::Fill if !on_card() && overlaps() => Some(16),
             CardKind::Read if t.shadow_ptr == 0 => overlaps().then_some(16),
             CardKind::Read | CardKind::Refresh if (t.kind == CardKind::Read || !on_card())
-                && touches_other(written, by_copy, t.shadow_ptr, t.from, t.to) => Some(17),
+                && match index.as_deref_mut() {
+                    Some(i) => overlaps() && i.other(by_copy, t.shadow_ptr, t.from, t.to),
+                    None => touches_other(written, by_copy, t.shadow_ptr, t.from, t.to),
+                } => Some(17),
             _ => None,
         };
     }
@@ -12444,18 +12644,19 @@ fn blocked_by(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
     items: &[CardStep],
-    count: bool,
+    index: Option<&mut FlightIndex>,
 ) -> Option<usize> {
-    let (why, stat) = PLANNED.with(|p| blocked_by_steps(written, by_copy, items, &p.borrow()))?;
+    let count = index.is_some();
+    let (why, stat) = PLANNED.with(|p| blocked_by_steps(written, by_copy, items, &p.borrow(), index))?;
     if count && let Some(slot) = stat {
         LATE_STATS[slot].fetch_add(1, Ordering::Relaxed);
     }
     Some(why)
 }
 
-fn late_blocked(copies: &SubmitCopies) -> Option<usize> {
+fn late_blocked(copies: &mut SubmitCopies) -> Option<usize> {
     let _zone = larp_tracy::zone!("late_blocked");
-    blocked_by(&copies.written, &copies.by_copy, &copies.items, true)
+    blocked_by(&copies.written, &copies.by_copy, &copies.items, Some(&mut copies.owners))
 }
 
 /// Pure step check for [`coalesce_blocked`]: returns `true` when `next_steps`
@@ -17616,23 +17817,28 @@ impl Host {
         let mut copies = SUBMIT_COPIES.take();
         copies.inline_writes = inline_writes_enabled(unique);
         timed(detail, Work::Plan, || prepare_copies(runs, late, &mut copies));
+        let pre_blocked = detail.map(|_| std::time::Instant::now());
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
-        } else if let Some(why) = late_blocked(&copies) {
+        } else if let Some(why) = late_blocked(&mut copies) {
             sendprep::blocked();
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
                 let read_settle = ReadSettle::begin(runs);
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, &copies.items, false).is_none());
+                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, &copies.items, None).is_none());
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
                 self.settle(&mut submitted, why);
             }
         }
+        if let (Some(t), Some(start)) = (detail, pre_blocked) {
+            t.work(Work::PreBlocked, start.elapsed());
+        }
+        let pre_sweep = detail.map(|_| std::time::Instant::now());
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         if crate::poolheap::reset_due() {
@@ -17670,6 +17876,9 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        }
+        if let (Some(t), Some(start)) = (detail, pre_sweep) {
+            t.work(Work::PreSweep, start.elapsed());
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
@@ -17714,7 +17923,7 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        self.object_send(this_submission, prelude_sends.as_mut());
+        timed(detail, Work::PreObjects, || self.object_send(this_submission, prelude_sends.as_mut()));
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -17816,7 +18025,7 @@ impl Host {
             if recheck {
                 copies.snapshot(&line());
             }
-            if recheck && late_blocked(&copies) == Some(WHY_READ) {
+            if recheck && late_blocked(&mut copies) == Some(WHY_READ) {
                 copy_batch.publish(self, this_submission);
                 if let Some(prelude) = &mut prelude_sends {
                     self.flush_prelude_sends(&mut submitted, prelude);
@@ -17825,7 +18034,7 @@ impl Host {
                 let settling = std::time::Instant::now();
                 {
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                    relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, &copies.items, false).is_none());
+                    relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, &copies.items, None).is_none());
                 }
                 let waited = settling.elapsed();
                 CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -21530,7 +21739,7 @@ struct Batch {
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: FastMap<usize, usize>,
+    index: refresh_index::RefreshIndex,
 }
 
 /// What a batch has gathered for one copy.
@@ -21563,7 +21772,7 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = *self.index.entry(key).or_insert_with(|| {
+        let at = self.index.entry(key, || {
             self.refreshes.push(Gathered {
                 shadow: shadow.clone(),
                 from: usize::MAX,
@@ -21606,9 +21815,11 @@ impl Batch {
 
     /// Remove only this copy's pending refresh, repairing the moved index.
     fn take_pending(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Option<Gathered> {
-        take_indexed(&mut self.refreshes, &mut self.index, std::sync::Arc::as_ptr(shadow) as usize, |moved| {
+        let gathered = take_indexed(&mut self.refreshes, &mut self.index.map, std::sync::Arc::as_ptr(shadow) as usize, |moved| {
             std::sync::Arc::as_ptr(&moved.shadow) as usize
-        })
+        });
+        if gathered.is_some() { self.index.invalidate(); }
+        gathered
     }
 
     /// Brings what was gathered for a copy up to date, timed.
@@ -21677,7 +21888,7 @@ impl Batch {
 
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
-        self.index.reuse();
+        self.index.clear();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {
@@ -23385,7 +23596,7 @@ impl Meter {
                 );
                 if let Some(sample) = detail {
                     let [lock, setup, refresh, send, queue] = sample.phases;
-                    let [plan, views, watch, lists, snapshots, textures, heap, card, close] = sample.work_ms;
+                    let [plan, views, watch, lists, snapshots, textures, heap, card, close, pre_blocked, pre_sweep, pre_objects] = sample.work_ms;
                     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
                     tracing::warn!(
                         dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
@@ -23401,6 +23612,9 @@ impl Meter {
                         prep_send_ms = format_args!("{send:.2}"),
                         pre_plan_ms = format_args!("{plan:.2}"),
                         pre_views_ms = format_args!("{views:.2}"),
+                        pre_blocked_ms = format_args!("{pre_blocked:.2}"),
+                        pre_sweep_ms = format_args!("{pre_sweep:.2}"),
+                        pre_objects_ms = format_args!("{pre_objects:.2}"),
                         prep_watch_ms = format_args!("{watch:.2}"),
                         prep_lists_ms = format_args!("{lists:.2}"),
                         prep_snapshots_ms = format_args!("{snapshots:.2}"),
@@ -27533,7 +27747,7 @@ mod lazy_touch_and_submit_tests {
         }
         // Both occurrences bypass the initial settle, so the shared wait
         // must cover the overlapping bytes before list 1 reads them.
-        assert_eq!(blocked_by_steps(&copies.written, &[], &copies.items, &plan), None);
+        assert_eq!(blocked_by_steps(&copies.written, &[], &copies.items, &plan, None), None);
         assert_eq!(plan.len(), 1);
         assert!(matches!(plan.get(&copies.items[0].at), Some(Planned::Wait(1, 12, 20))));
         let (waits, has_plans) = replay_plans(&plan);
@@ -27596,7 +27810,7 @@ mod lazy_touch_and_submit_tests {
                             _ => {}
                         }
                     }
-                    assert_eq!(blocked_by_steps(&written, &[], &copies.items, &planned), expected);
+                    assert_eq!(blocked_by_steps(&written, &[], &copies.items, &planned, None), expected);
                 }
             }
             copies.reset();
@@ -27647,7 +27861,7 @@ mod lazy_touch_and_submit_tests {
         let exact = CardStep { step_idx: 1, at: 2, kind: CardKind::Read, ..refresh };
         let mut plan = FastMap::default();
         let check = |steps: &[CardStep], owner, plan: &FastMap<_, _>| {
-            blocked_by_steps(&[(16, 32)], &[(owner, 16, 32)], steps, plan)
+            blocked_by_steps(&[(16, 32)], &[(owner, 16, 32)], steps, plan, None)
         };
         assert_eq!(check(&[refresh, exact], 7, &plan), None);
         assert_eq!(check(&[refresh], 8, &plan), Some((WHY_READ, Some(17))));
@@ -28456,7 +28670,24 @@ mod fed_prelude_tests {
             result => result,
         };
         let host = initialize_once(&HOST, || device).unwrap();
+        crate::descriptor::v9_tests::check_warp_descriptors(host);
+        crate::descriptor::host::check_warp_dynamic();
+        crate::shadow::check_warp_snapshot(host);
+        crate::resource::check_warp_v11_borrow();
         let shadow = crate::shadow::Shadow::fed_for_test(0x10000, 512);
+        let mut refreshes = Batch::default();
+        let other = crate::shadow::Shadow::fed_for_test(0x11000, 512);
+        for _ in 0..16_384 {
+            refreshes.entry(&shadow);
+            refreshes.entry(&other);
+            assert!(std::sync::Arc::ptr_eq(&refreshes.take_pending(&shadow).unwrap().shadow, &shadow));
+            assert!(std::sync::Arc::ptr_eq(&refreshes.entry(&other).shadow, &other));
+            refreshes.entry(&shadow);
+            assert!(std::sync::Arc::ptr_eq(&refreshes.take_pending(&other).unwrap().shadow, &other));
+        }
+        refreshes.flush();
+        assert!(refreshes.refreshes.is_empty());
+        eprintln!("V11 WARP refresh Batch: 16384 swap removals, reinsertions and final flush passed");
         check_lifetime(host, &shadow);
         check_epochs(host, &shadow);
         check_deferred_refresh_epochs(host, &shadow);
