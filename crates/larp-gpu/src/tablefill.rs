@@ -206,21 +206,46 @@ impl CachedLayout {
                 return set[0].as_ref().unwrap().clone();
             }
             add(N::LayoutCacheMisses, 1);
-            // Decode only the owned key. A second read of title memory
-            // here could associate a changed fingerprint with stale entries.
-            let source: Box<[[u8; 4]]> = words.into();
-            let mut entries = Vec::with_capacity(source.len());
-            decode(header, &source, &mut entries);
-            let shape = if extra == [0; 3] && header.count <= 1024 && entries.len() == source.len() {
-                LayoutShape::compile(header, &entries).map(Rc::new)
-            } else {
-                None
-            };
-            let item = Rc::new(Self { header, extra, source, entries: entries.into_boxed_slice(), shape });
+            static REUSE: OnceLock<bool> = OnceLock::new();
+            let reuse = *REUSE.get_or_init(|| crate::draw::opt_flag("LARP_OPT_LAYOUT_REUSE"));
+            let victim = if reuse { set[1].take() } else { None };
+            let item = Self::replace(victim, header, extra, words);
             set[1] = set[0].replace(item.clone());
             item
         })
     }
+
+    // The displaced way and its shape can independently still be in use.
+    // Recycle only uniquely owned allocations. Keep boxed slices so cold
+    // layouts cannot pin the capacity of an arbitrarily larger predecessor.
+    fn replace(victim: Option<Rc<Self>>, header: Layout, extra: [u8; 3], words: &[[u8; 4]]) -> Rc<Self> {
+        let mut item = unique_or_new(victim, || Self { header, extra, source: Box::default(), entries: Box::default(), shape: None });
+        let cached = Rc::get_mut(&mut item).unwrap();
+        cached.header = header;
+        cached.extra = extra;
+        // Decode only the owned key. A second read of title memory here
+        // could associate a changed fingerprint with stale entries.
+        if words.len() == cached.source.len() {
+            cached.source.copy_from_slice(words);
+        } else {
+            cached.source = words.into();
+        }
+        let mut entries = std::mem::take(&mut cached.entries).into_vec();
+        entries.clear();
+        entries.reserve_exact(words.len());
+        decode(header, &cached.source, &mut entries);
+        cached.shape = if extra == [0; 3] && header.count <= 1024 && entries.len() == words.len() {
+            LayoutShape::compile(header, &entries, cached.shape.take())
+        } else {
+            None
+        };
+        cached.entries = entries.into_boxed_slice();
+        item
+    }
+}
+
+fn unique_or_new<T>(mut old: Option<Rc<T>>, new: impl FnOnce() -> T) -> Rc<T> {
+    old.take_if(|rc| Rc::get_mut(rc).is_some()).unwrap_or_else(|| Rc::new(new()))
 }
 
 /// Immutable, recorder-local interpretation of the title's layout. The
@@ -232,11 +257,21 @@ pub(crate) struct LayoutShape {
 }
 
 impl LayoutShape {
-    fn compile(header: Layout, entries: &[u32]) -> Option<Self> {
+    fn compile(header: Layout, entries: &[u32], old: Option<Rc<Self>>) -> Option<Rc<Self>> {
         if entries.is_empty() || entries.len() > usize::from(header.count) {
             return None;
         }
-        let mut at = vec![0; usize::from(header.count)];
+        let mut shape = unique_or_new(old, || Self { at: Box::default(), runs: Box::default() });
+        let storage = Rc::get_mut(&mut shape).unwrap();
+        let count = usize::from(header.count);
+        if storage.at.len() == count {
+            storage.at.fill(0);
+        } else {
+            storage.at = vec![0; count].into_boxed_slice();
+        }
+        let at = &mut storage.at;
+        let mut runs = std::mem::take(&mut storage.runs).into_vec();
+        runs.clear();
         for (i, &e) in entries.iter().enumerate() {
             let index = &mut at[(e & INDEX) as usize];
             if *index != 0 {
@@ -244,7 +279,6 @@ impl LayoutShape {
             }
             *index = i as u16 + 1;
         }
-        let mut runs = Vec::new();
         let mut k = 0;
         while k < at.len() {
             if at[k] == 0 {
@@ -257,9 +291,8 @@ impl LayoutShape {
             }
             runs.push(start as u16..k as u16);
         }
-        Some(Self {
-            at: at.into_boxed_slice(), runs: runs.into_boxed_slice(),
-        })
+        storage.runs = runs.into_boxed_slice();
+        Some(shape)
     }
 
     /// Full builds overwrite every covered slot. Null only the holes in
@@ -371,6 +404,33 @@ fn append_valid_entries(mut words: &[[u8; 4]], count: u32, runs: [usize; 3], out
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn displaced_layout_reuses_private_buffers_but_never_a_live_shape_or_way() {
+        let header = Layout { count: 4, sizes: [0, 2, 0, 0, 0] };
+        let words = |a, b| [[0, 0, a, 0], [0, 0, b, 0]];
+        let replace = |old, a, b| CachedLayout::replace(old, header, [0; 3], &words(a, b));
+        let pointers = |item: &CachedLayout| {
+            let shape = item.shape.as_ref().unwrap();
+            (item.source.as_ptr(), item.entries.as_ptr(), shape.at.as_ptr(), shape.runs.as_ptr())
+        };
+        let item = replace(None, 0, 1);
+        let first = pointers(&item);
+        let item = replace(Some(item), 3, 2);
+        assert_eq!(pointers(&item), first);
+        assert_eq!(&*item.entries, &[3, 2]);
+        let shape = item.shape.clone().unwrap();
+        let item = replace(Some(item), 1, 3);
+        assert_eq!(&*shape.at, &[0, 0, 2, 1]);
+        assert_eq!(&*shape.runs, &[2..4]);
+        assert_eq!(&*item.shape.as_ref().unwrap().at, &[0, 1, 0, 2]);
+        let conflict = replace(Some(item.clone()), 1, 1);
+        assert!(conflict.shape.is_none());
+        assert_eq!(&*item.entries, &[1, 3]);
+        let malformed = replace(Some(item), 0, 4);
+        assert!(malformed.shape.is_none());
+        assert_eq!(&*malformed.entries, &[0]);
+    }
 
     #[test]
     fn unified_layout_content_runs_and_legacy_fallback() {

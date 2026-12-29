@@ -46,10 +46,10 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
+//! With added workers, async compute is turned off by the title's own switch: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! two each are eleven). This switch is independent of the host queue type.
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -1782,6 +1782,23 @@ mod tests {
         assert_eq!(SITE_WORKER_DONE.rva + 5, exit.rva);
         let rel = i32::from_le_bytes(exit.expected[8..12].try_into().unwrap());
         assert_eq!((exit.rva + 12).wrapping_add_signed(rel as isize), 0x043C_4215);
+    }
+
+    #[test]
+    fn v6_balance_only_skips_new_normal_boosts_during_translator_waits() {
+        for value in [None, Some("0"), Some("1")] {
+            let on = default_off(value);
+            assert_eq!(task_priority(1, on, || true), (value != Some("1")).then_some(1));
+            assert_eq!(task_priority(1, on, || false), Some(1));
+            assert_eq!(task_priority(2, on, || unreachable!()), Some(2));
+            assert_eq!(task_priority(15, on, || unreachable!()), Some(15));
+        }
+        assert_eq!(task_priority(1, false, || unreachable!()), Some(1));
+        assert!(balance_on(Some("1"), || 12));
+        assert!(!balance_on(Some("1"), || 13));
+        assert!(!balance_on(Some("0"), || unreachable!()));
+        let requested = default_off(std::env::var("LARP_OPT_SUBRENDER_BALANCE").ok().as_deref());
+        assert_eq!(balance_subrender(), requested && larp_hle::modules::placement::effective_frame_threads() <= 12);
     }
 
     #[test]
@@ -6046,6 +6063,24 @@ fn boost_from(old: i32, target: i32) -> Option<i32> {
     (old != THREAD_PRIORITY_ERROR_RETURN && old < target).then_some(old)
 }
 
+/// Only withhold a new +1 boost during an actual translator wait. Do not
+/// lower running workers, change a saved wave priority or override +2/+15.
+fn task_priority(target: i32, balance: bool, waiting: impl FnOnce() -> bool) -> Option<i32> {
+    (!(balance && target == THREAD_PRIORITY_ABOVE_NORMAL && waiting())).then_some(target)
+}
+
+fn balance_on(value: Option<&str>, threads: impl FnOnce() -> usize) -> bool {
+    default_off(value) && threads() <= 12
+}
+
+fn balance_subrender() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| balance_on(
+        std::env::var("LARP_OPT_SUBRENDER_BALANCE").ok().as_deref(),
+        larp_hle::modules::placement::effective_frame_threads,
+    ))
+}
+
 /// Boosts the current thread to [`boost_priority`] if it runs lower, returning
 /// its previous priority only when the boost took effect, so the caller
 /// restores exactly what it changed.
@@ -6054,7 +6089,7 @@ fn boost_current_thread_priority() -> Option<i32> {
     #[cfg(windows)]
     // SAFETY: Win32 pseudo-handle for the calling thread.
     unsafe {
-        let target = boost_priority()?;
+        let target = task_priority(boost_priority()?, balance_subrender(), larp_gpu::list::translators_awaited)?;
         let h = GetCurrentThread();
         let old = boost_from(GetThreadPriority(h), target)?;
         if SetThreadPriority(h, target) != 0 {
@@ -6935,8 +6970,7 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
 /// 6 physical cores with 8 recording threads alongside 6 deferred-list
 /// translators and trims added-slot thunk/setter-replay work from 3 threads
-/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
-/// switch remains unchanged unless the user explicitly asks for `5`.
+/// down to 1. Adding any worker requires disabling title async compute.
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     if most <= BUILT {
         return None;
@@ -6990,6 +7024,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        tracing::info!("recording threads: {BUILT} (native), title async compute switch unchanged, no wave LPT or phase splits");
         install_lpt_scheduler(blake3_hex, s, base, BUILT);
         return;
     };
@@ -7029,7 +7064,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(replayed) => {
             install_lpt_scheduler(blake3_hex, s, base, threads);
             tracing::info!(
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; title async compute off"
             );
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),

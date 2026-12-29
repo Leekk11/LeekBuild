@@ -11,6 +11,8 @@ export type GraphicsPreset = {
 }
 
 const profiles = [
+  { id: 'low-vram', label: '6–8 GB VRAM', mode: 'balanced', draw: '50%', density: '40%',
+    hint: 'Series S + FSR Balanced with heavy shadows, fog and reflections trimmed while keeping sharp textures.' },
   { id: 'max-fps', label: 'Max FPS', mode: 'performance', draw: '50%', density: '40%',
     hint: 'Highest FPS for 8 GB GPUs. Softer image.' },
   { id: 'performance', label: 'Performance', mode: 'balanced', draw: '70%', density: '50%',
@@ -20,6 +22,29 @@ const profiles = [
   { id: 'quality', label: 'Quality', mode: 'quality', draw: '100%', density: '100%',
     hint: 'Full draw distance, crowds, and sharp upscaling.' },
 ]
+
+// Safe non-texture trims for 6-8 GB VRAM GPUs (RTX 3050 / GTX 1060 / RX 6500-6600).
+// Never touches texture streaming limits or mip shifts that cause blurry/laggy textures.
+const lowVramDetail: Values = {
+  ray_reconstruction: 'off',
+  neural_rendering: 'off',
+  frame_warp: 'off',
+  motion_blur: 'off',
+  volumetrics_quality: 'low',
+  volumetrics_lighting_quality: 'low',
+  volumetrics_raymarch_resolution_unclamped: 'off',
+  reflection_quality: 'low',
+  mirror_quality: 'low',
+  water_reflection_ssr: 'off',
+  rt_lod_light_shadows: 'off',
+  rt_dynamic_shadows: 'off',
+  shadow_long_shadows: 'off',
+  shadow_particle_shadows: 'off',
+  shadow_grass_shadows: 'low',
+  tree_tessellation_enabled: 'off',
+  map_msaa: 'off',
+  vrs_enabled: 'on',
+}
 
 // Adapted from recompdev/tequila v0.3.0 (49973e7, GPL-3.0) and LMB v0.6.3.
 // Only the console selector owns these detail overrides.
@@ -82,10 +107,23 @@ export function activeConsoleProfile() {
   return matches.length > entries.length / 2 ? 'ps5-pro' : 'series-x'
 }
 
+export function activeLowVramPreset(): boolean {
+  if (state.config.launch.console !== 'series-s') return false
+  const entries = Object.entries(lowVramDetail)
+  const matches = entries.filter(([key, value]) => settingValue(key) === value)
+  return matches.length > entries.length / 2
+}
+
 export function consoleProfileEdit(id: string): GraphicsPreset {
   const pro = id === 'ps5-pro'
   if (!pro && activeConsoleProfile() !== 'ps5-pro') {
-    return { launch: { console: id }, settings: {} }
+    const settings: Values = {}
+    if (id !== 'series-s' && activeLowVramPreset()) {
+      for (const [key, value] of Object.entries(lowVramDetail)) {
+        if (settingValue(key) === value) settings[key] = 'default'
+      }
+    }
+    return { launch: { console: id }, settings }
   }
   const nvidia = isNvidiaGpu()
   const dlss = nvidia && ['default', 'dlss'].includes(settingValue('upscaler'))
@@ -128,6 +166,22 @@ export function graphicsPresets() {
   const fg = smartFrameGeneration()
   const pins = presetOverrides()
   return profiles.map(profile => {
+    if (profile.id === 'low-vram') {
+      const settings: Values = {
+        ...lowVramDetail,
+        frame_generator: 'fsr',
+        frame_generation: 'off',
+        upscaler: 'fsr',
+        upscaler_mode: profile.mode,
+        texture_detail: '1 level down',
+        draw_scale: profile.draw,
+        lod_scale: 'default',
+        crowd_density: profile.density,
+        traffic_density: profile.density,
+      }
+      for (const key of pins) delete settings[key]
+      return { ...profile, launch: { console: 'series-s', useMfgUnlocker: false }, settings }
+    }
     const settings: Values = {
       ...fg.settings,
       upscaler: nvidia ? 'dlss' : 'fsr', upscaler_mode: profile.mode,
@@ -141,10 +195,11 @@ export function graphicsPresets() {
 }
 
 // Frame generation is independently adjustable and runtime availability can change.
-export function matchesPreset({ settings }: GraphicsPreset): boolean {
-  return !state.hardwarePending &&
-    Object.entries(settings).every(([key, value]) =>
-      key === 'frame_generation' || key === 'frame_generator' || settingValue(key) === value)
+export function matchesPreset(preset: GraphicsPreset & { id?: string }): boolean {
+  if (state.hardwarePending) return false
+  if (preset.id === 'low-vram' && state.config.launch.console !== 'series-s') return false
+  return Object.entries(preset.settings).every(([key, value]) =>
+    key === 'frame_generation' || key === 'frame_generator' || settingValue(key) === value)
 }
 
 export function needsMoreVram(id: string): boolean {
@@ -234,7 +289,16 @@ export function applyConsoleProfile(id: string): void {
 
 export function applyGraphicsPreset(id: string): void {
   const preset = graphicsPresets().find(item => item.id === id)
-  if (preset) applyWithUndo(preset, t(preset.label), id)
+  if (!preset) return
+  if (id !== 'low-vram' && activeLowVramPreset()) {
+    const settings: Values = { ...preset.settings }
+    for (const [key, value] of Object.entries(lowVramDetail)) {
+      if (!(key in settings) && settingValue(key) === value) settings[key] = 'default'
+    }
+    applyWithUndo({ launch: preset.launch, settings }, t(preset.label), id)
+    return
+  }
+  applyWithUndo(preset, t(preset.label), id)
 }
 
 export function undoGraphicsPreset(): void {
@@ -247,10 +311,14 @@ export function undoGraphicsPreset(): void {
 }
 
 export function experimentalOverrides(): string[] {
-  // A Pro profile can have extra overrides. Keep its curated detail intact.
+  // Pro and 6-8 GB VRAM profiles own curated overrides; keep them out of experimental warnings.
   const pro = activeConsoleProfile() === 'ps5-pro'
+  const lowVram = activeLowVramPreset()
   return [...state.definitions.values()]
-    .filter(({ advanced, key }) => advanced && settingValue(key) !== 'default' && !(pro && settingValue(key) === proDetail[key]))
+    .filter(({ advanced, key }) =>
+      advanced && settingValue(key) !== 'default'
+      && !(pro && settingValue(key) === proDetail[key])
+      && !(lowVram && settingValue(key) === lowVramDetail[key]))
     .map(def => def.key)
 }
 

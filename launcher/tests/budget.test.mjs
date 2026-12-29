@@ -455,7 +455,7 @@ test('only a matching run narrows the range and reports pressure', () => {
 
 test('VRAM labels and all structured reasons are translated across the 13 catalogs', async () => {
   const locales = new URL('../src/locales/', import.meta.url)
-  const files = readdirSync(locales).filter(file => file.endsWith('.ts'))
+  const files = readdirSync(locales).filter(file => file !== 'en.ts' && file.endsWith('.ts'))
   assert.equal(files.length, 13)
   const keys = ['Approx. VRAM fit', 'About {0}-{1} GB of ~{2} GB', 'Heavy VRAM', 'Experimental', 'Trim to fit', 'Undo',
     'Graphics settings trimmed.', 'Dismiss', presetAdvice, int8Advice,

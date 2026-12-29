@@ -2,17 +2,80 @@
 //! of the title's per-frame allowance. The streaming thread applies it to
 //! the eligibility check. Neither thread needs an address in the image.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::{Duration, Instant};
 
 const NATIVE: u32 = 4;
-// Zero until the opt-in eligibility detour has actually been placed.
-// This one number is the entire message. It publishes no other memory.
+const SMART_MAX: u32 = 6; // 1.5x, even at very low FPS.
+// Zero until the eligibility detour has actually been placed.
 static QUARTERS: AtomicU32 = AtomicU32::new(0);
+static SMART: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Smart,
+    Adaptive,
+}
+
+fn mode(adaptive: Option<&str>, smart: Option<&str>) -> Option<Mode> {
+    if adaptive == Some("1") {
+        Some(Mode::Adaptive)
+    } else {
+        crate::perf_flags::default_on_flag(smart).then_some(Mode::Smart)
+    }
+}
+
+pub fn configured() -> Option<Mode> {
+    mode(
+        std::env::var("LARP_ADAPTIVE_MIP_LIMITS").ok().as_deref(),
+        std::env::var("LARP_OPT_SMART_MIP_STREAM").ok().as_deref(),
+    )
+}
 
 /// Called once, before the title starts.
-pub fn enable() {
+pub fn enable(mode: Mode) {
+    SMART.store(mode == Mode::Smart, Relaxed);
     QUARTERS.store(NATIVE, Relaxed);
+}
+
+// Keep the eligibility path independent of thin shedding and the scheduler lock.
+// A single waiting read blocks extra requests immediately. Remember urgent work
+// and bursts (the default 12T helper threshold) even if drained between frames.
+struct Reads {
+    waiting: AtomicBool,
+    burst: AtomicBool,
+}
+
+impl Reads {
+    fn publish(&self, waiting: usize, urgent: bool) {
+        self.waiting.store(waiting != 0, Release);
+        if waiting >= 3 || urgent {
+            self.burst.store(true, Relaxed);
+        }
+    }
+
+    fn begin_frame(&self) -> bool {
+        // Acknowledge a burst only after retiring the previous grant. A
+        // concurrent eligibility check reads the grant after the latch.
+        QUARTERS.store(NATIVE, Relaxed);
+        self.burst.swap(false, Release) || self.waiting.load(Acquire)
+    }
+
+    fn blocked(&self) -> bool {
+        self.waiting.load(Acquire) || self.burst.load(Acquire)
+    }
+}
+
+static READS: Reads = Reads {
+    waiting: AtomicBool::new(false),
+    burst: AtomicBool::new(false),
+};
+
+pub(crate) fn report_reads(waiting: usize, urgent: bool) {
+    if SMART.load(Relaxed) {
+        READS.publish(waiting, urgent);
+    }
 }
 
 pub(super) struct Sample {
@@ -40,20 +103,61 @@ fn pressure(vram_level: u32, low_ram: bool) -> bool {
     vram_level > 0 || low_ram
 }
 
+fn live_memory_pressure() -> bool {
+    pressure(crate::cardmem::pressure_level(), crate::heaps::storage_low_ram())
+}
+
+fn smart_pressure(
+    recovering: bool,
+    headroom: Option<(u64, u64)>,
+    card: Option<crate::cardmem::Figures>,
+) -> bool {
+    headroom.is_none()
+        || crate::heaps::storage_ram_pressure(recovering, headroom)
+        || card.is_none_or(|f| f.target().saturating_sub(f.used) < f.reserve())
+}
+
 pub(super) fn frame() {
     if QUARTERS.load(Relaxed) == 0 {
         return;
     }
-    // Serialize origin samples and live cap changes with the pacing clock.
+    let smart = SMART.load(Relaxed);
+    // Sample once per frame outside the pacing lock. No memory queries,
+    // allocation or mutex acquisition on the smart eligibility path.
+    let room = smart.then(|| {
+        let headroom = crate::pipeline::headroom::sample(Duration::ZERO)
+            .map(|(commit, physical, _)| (commit, physical));
+        (headroom, crate::cardmem::figures())
+    });
     let mut clock = super::clock();
     let target = clock.timer.as_ref().map_or(Duration::ZERO, |c| c.interval);
-    let quarters = sample(
-        &mut clock.mip_sample,
-        Instant::now(),
-        target,
-        under_pressure(),
-    );
+    let at = Instant::now();
+    let quarters = if let Some((headroom, card)) = room {
+        smart_sample(
+            &mut clock.mip_sample,
+            at,
+            target,
+            READS.begin_frame() || live_memory_pressure(),
+            headroom,
+            card,
+        )
+    } else {
+        sample(&mut clock.mip_sample, at, target, under_pressure())
+    };
     QUARTERS.store(quarters, Relaxed);
+}
+
+fn smart_sample(
+    previous: &mut Option<Sample>,
+    at: Instant,
+    target: Duration,
+    blocked: bool,
+    headroom: Option<(u64, u64)>,
+    card: Option<crate::cardmem::Figures>,
+) -> u32 {
+    let recovering = !previous.as_ref().is_some_and(|s| s.slow);
+    let pressure = blocked || smart_pressure(recovering, headroom, card);
+    sample(previous, at, target, pressure).min(SMART_MAX)
 }
 
 fn sample(previous: &mut Option<Sample>, at: Instant, target: Duration, pressure: bool) -> u32 {
@@ -87,8 +191,12 @@ fn sample(previous: &mut Option<Sample>, at: Instant, target: Duration, pressure
 pub struct Scale(u32);
 
 pub fn scale() -> Option<Scale> {
+    let smart = SMART.load(Relaxed);
+    if smart && (READS.blocked() || live_memory_pressure()) {
+        return None;
+    }
     let quarters = QUARTERS.load(Relaxed);
-    (quarters > NATIVE && !under_pressure()).then_some(Scale(quarters))
+    (quarters > NATIVE && (smart || !under_pressure())).then_some(Scale(quarters))
 }
 
 impl Scale {
@@ -109,6 +217,86 @@ impl Scale {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v7_smart_is_default_and_legacy_requires_explicit_opt_in() {
+        assert_eq!(mode(None, None), Some(Mode::Smart));
+        assert_eq!(mode(Some("0"), Some("1")), Some(Mode::Smart));
+        assert_eq!(mode(Some("true"), Some("0")), None);
+        assert_eq!(mode(None, Some(" OFF ")), None);
+        assert_eq!(mode(Some("1"), None), Some(Mode::Adaptive));
+        assert_eq!(mode(Some("1"), Some("0")), Some(Mode::Adaptive));
+    }
+
+    #[test]
+    fn v7_smart_120_cap_limits_slow_frames_and_rearms_after_pressure() {
+        let target = Duration::from_micros(8_333);
+        let mut previous = None;
+        let mut at = Instant::now();
+        let card = Some(crate::cardmem::figures_with_cap(10 << 30, 6 << 30, 0));
+        let mut step = |us, blocked| {
+            at += Duration::from_micros(us);
+            smart_sample(&mut previous, at, target, blocked, Some((5 << 30, 875 << 20)), card)
+        };
+        assert_eq!(step(8_333, false), 4);
+        assert_eq!(step(31_250, false), 4);
+        assert_eq!(step(38_462, false), 6);
+        assert_eq!(step(100_000, false), 6);
+        assert_eq!(step(33_333, true), 4);
+        assert_eq!(step(33_333, false), 4);
+        assert_eq!(step(33_333, false), 6);
+        assert_eq!(step(20_833, false), 5);
+        assert_eq!(step(8_333, false), 4);
+        assert_eq!(series(8_333, &[33_333, 33_333, 100_000]), [4, 8, 16]);
+    }
+
+    #[test]
+    fn v7_smart_memory_backpressure_requires_known_room_and_recovery_margin() {
+        let card = Some(crate::cardmem::figures_with_cap(10 << 30, 6 << 30, 0));
+        let tight = Some(crate::cardmem::figures_with_cap(10 << 30, 10 << 30, 0));
+        let healthy = Some((5 << 30, 875 << 20));
+        assert!(!smart_pressure(true, healthy, card));
+        assert!(smart_pressure(false, None, card));
+        assert!(smart_pressure(false, healthy, None));
+        assert!(smart_pressure(false, healthy, tight));
+        assert!(smart_pressure(false, Some((1 << 30, 4 << 30)), card));
+        assert!(smart_pressure(false, Some((5 << 30, 511 << 20)), card));
+        for marginal in [(2 << 30, 4 << 30), (5 << 30, 600 << 20)] {
+            assert!(!smart_pressure(false, Some(marginal), card));
+            assert!(smart_pressure(true, Some(marginal), card));
+        }
+    }
+
+    #[test]
+    fn v7_smart_dstorage_backpressure_reaches_eligibility_between_frames() {
+        use crate::list::update_dstorage_pressure;
+        if crate::descriptor::stage::run_isolated_with(
+            "frame::mip_limits::tests::v7_smart_dstorage_backpressure_reaches_eligibility_between_frames",
+            |cmd| {
+                cmd.env_remove("LARP_ADAPTIVE_MIP_LIMITS").env_remove("LARP_OPT_SMART_MIP_STREAM");
+            },
+        ) {
+            return;
+        }
+        enable(configured().unwrap());
+        QUARTERS.store(SMART_MAX, Relaxed);
+        assert_eq!(scale().unwrap().count(192), 128);
+        update_dstorage_pressure(1, Some(Instant::now()), false);
+        assert!(scale().is_none());
+        assert!(READS.begin_frame());
+        update_dstorage_pressure(0, None, false);
+        assert!(!READS.begin_frame());
+        for (waiting, urgent) in [(3, false), (1, true)] {
+            QUARTERS.store(SMART_MAX, Relaxed);
+            assert!(scale().is_some());
+            update_dstorage_pressure(waiting, Some(Instant::now()), urgent);
+            update_dstorage_pressure(0, None, false);
+            assert!(scale().is_none());
+            assert!(READS.begin_frame());
+            assert!(scale().is_none());
+            assert!(!READS.begin_frame());
+        }
+    }
 
     fn series(target_us: u64, intervals_us: &[u64]) -> Vec<u32> {
         let target = Duration::from_micros(target_us);

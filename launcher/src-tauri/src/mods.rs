@@ -9,16 +9,48 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
+
+mod companion;
+pub use companion::{
+    add_companion, add_native, companion_folder, inspect_companion, install_bridge,
+    launch_companion, move_root_xinput, remove_companion, toggle_companion,
+};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct CompanionMod {
+    pub id: String,
+    pub name: String,
+    pub launcher_path: PathBuf,
+    #[serde(default)]
+    pub auto_launch: bool,
+    pub bridge_source: Option<PathBuf>,
+    pub bridge_installed_name: Option<String>,
+    // Ownership is scoped to this installation and the exact bytes we wrote.
+    pub bridge_dir: Option<PathBuf>,
+    pub bridge_sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionStatus {
+    #[serde(flatten)]
+    pub entry: CompanionMod,
+    pub bridge_installed: bool,
+    pub bridge_owned: bool,
+    pub bridge_inactive: bool,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModList {
     pub folders: Vec<ModFolder>,
     pub mods: Vec<ModEntry>,
+    pub companions: Vec<CompanionStatus>,
+    pub root_xinput: bool,
     pub vise: Option<Vise>,
     pub no_mods: bool,
     pub warnings: Vec<String>,
@@ -153,7 +185,9 @@ fn check_dir(dir: &Path) -> Result<bool> {
 
 fn runner(config: &Config) -> Result<&Path> {
     let exe = &config.paths.larp_exe;
-    let dir = exe.parent().context("Choose the VODKA core in Settings → Launcher → Folders first.")?;
+    let dir = exe
+        .parent()
+        .context("Choose the Leek Build core in Settings → Launcher → Folders first.")?;
     ensure!(
         check_dir(dir)?
             && exe
@@ -473,20 +507,24 @@ fn read_optional(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn verify_proxy(dir: &Path, path: &Path) -> Result<()> {
+fn has_vise_signature(bytes: &[u8]) -> bool {
     // The Windows installer only tracks names, which outlive a replacement DLL.
     // Identify the actual adapter via its bootstrap export lookup and environment
     // flag (VISE adapters/xinput1_4/proxy.cpp), without executing it.
-    let bytes = read_optional(path, 16 * 1024 * 1024)?.context("VISE proxy is missing")?;
     let bootstrap = b"vise_core_bootstrap\0";
     let flag: Vec<u8> = "VISE_XINPUT_NO_BOOTSTRAP\0"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
+    bytes.starts_with(b"MZ")
+        && bytes.windows(bootstrap.len()).any(|s| s == bootstrap)
+        && bytes.windows(flag.len()).any(|s| s == flag)
+}
+
+fn verify_proxy(dir: &Path, path: &Path) -> Result<()> {
+    let bytes = read_optional(path, 16 * 1024 * 1024)?.context("VISE proxy is missing")?;
     ensure!(
-        bytes.starts_with(b"MZ")
-            && bytes.windows(bootstrap.len()).any(|s| s == bootstrap)
-            && bytes.windows(flag.len()).any(|s| s == flag),
+        has_vise_signature(&bytes),
         "Cannot verify {} as the VISE proxy. It was left untouched.",
         path.display()
     );
@@ -661,6 +699,10 @@ fn vise(config: &Config, warnings: &mut Vec<String>) -> Result<Option<Vise>> {
     }))
 }
 
+pub fn native_override() -> bool {
+    env::var("LARP_NO_MODS").is_ok_and(|s| s.trim() == "1")
+}
+
 pub fn list(config: &Config) -> ModList {
     let mut warnings = Vec::new();
     let folders = native_folders(config, extra_dir(config), &mut warnings);
@@ -673,12 +715,20 @@ pub fn list(config: &Config) -> ModList {
     } else {
         None
     };
+    let root_xinput = runner(config).is_ok_and(|dir| {
+        companion::root_xinput(dir).unwrap_or_else(|error| {
+            warnings.push(format!("{error:#}"));
+            false
+        })
+    });
     ModList {
+        companions: companion::statuses(config, &folders, &mods),
+        root_xinput,
         folders,
         mods,
         vise,
         warnings,
-        no_mods: env::var("LARP_NO_MODS").is_ok_and(|s| s.trim() == "1"),
+        no_mods: native_override(),
     }
 }
 
@@ -891,6 +941,217 @@ mod tests {
             );
             fs::write(self.root.join(PROXY), proxy).unwrap();
         }
+    }
+
+    #[test]
+    fn companion_folder_picks_full_batch_and_installs_only_in_default_mods() -> Result<()> {
+        let mut f = Fixture::new();
+        let base = f._temp.path();
+        let dir = base.join("GTA6-ModMenu-RU-v3.2");
+        fs::create_dir(&dir)?;
+        for name in [
+            "GTA6-ModMenu-Lite.bat",
+            "GTA6-ModMenu-Lite.exe",
+            "GTA6-ModMenu-RU.bat",
+            "helper.exe",
+        ] {
+            fs::write(dir.join(name), b"@echo ran > ran.txt")?;
+        }
+        let source = dir.join(PROXY);
+        fs::write(&source, b"bridge v1")?;
+        let target = f.root.join("mods/GTA6Bridge.dll");
+        let preview = inspect_companion(&dir)?;
+        assert_eq!(preview.name, "GTA6-ModMenu-RU");
+        assert_eq!(preview.bridge_source.as_deref(), Some(source.as_path()));
+        assert!(!target.exists());
+        add_companion(base, &mut f.config, &dir, true)?;
+        let saved = Config::read_saved(base)?.unwrap();
+        let item = &saved.companion_mods[0];
+        assert!(!item.auto_launch);
+        assert_eq!(item.launcher_path, dir.join("GTA6-ModMenu-RU.bat"));
+        assert_eq!(
+            item.bridge_installed_name.as_deref(),
+            Some("GTA6Bridge.dll")
+        );
+        assert_eq!(fs::read(&target)?, b"bridge v1");
+        assert!(!f.root.join(PROXY).exists() && !dir.join("ran.txt").exists());
+        assert!(!f.config.paths.mods_dir.join("GTA6Bridge.dll").exists());
+        let listed = list(&saved);
+        assert!(listed.companions[0].bridge_owned);
+        let ipc = serde_json::to_value(&listed)?;
+        assert_eq!(
+            ipc["companions"][0]["launcher_path"],
+            serde_json::to_value(&item.launcher_path)?
+        );
+        assert_eq!(ipc["companions"][0]["bridgeInstalled"], true);
+        assert_eq!(ipc["rootXinput"], false);
+        assert!(add_companion(base, &mut f.config, &item.launcher_path, true).is_err());
+        fs::write(&source, b"bridge v2")?;
+        install_bridge(base, &mut f.config, &item.id)?;
+        assert_eq!(fs::read(&target)?, b"bridge v2");
+        set_enabled(&f.config, &target, false)?;
+        assert!(list(&f.config).companions[0].bridge_inactive);
+        remove_companion(base, &mut f.config, &item.id, true)?;
+        assert!(!target.with_extension("dll.disabled").exists());
+        assert_eq!(fs::read(source)?, b"bridge v2");
+        Ok(())
+    }
+
+    #[test]
+    fn companion_opt_out_toggle_remove_and_stale_config() -> Result<()> {
+        let mut f = Fixture::new();
+        let base = f._temp.path();
+        let dir = f.config.paths.game_dir.clone();
+        fs::write(dir.join("Menu.CmD"), [])?;
+        fs::write(dir.join("ChaosBridge64.DLL"), b"chaos")?;
+        let mut stale = f.config.clone();
+        add_companion(base, &mut f.config, &dir, false)?;
+        let id = f.config.companion_mods[0].id.clone();
+        assert!(!f.root.join("mods").exists());
+        assert!(!list(&f.config).companions[0].bridge_installed);
+        assert!(toggle_companion(base, &mut f.config, "bad", true).is_err());
+        toggle_companion(base, &mut f.config, &id, true)?;
+        stale.restore_companions(base)?;
+        assert!(stale.companion_mods[0].auto_launch);
+        install_bridge(base, &mut f.config, &id)?;
+        remove_companion(base, &mut f.config, &id, false)?;
+        assert_eq!(fs::read(f.root.join("mods/GTA6Bridge.dll"))?, b"chaos");
+        assert!(dir.join("Menu.CmD").is_file());
+        stale.restore_companions(base)?;
+        assert!(stale.companion_mods.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn companion_never_replaces_or_removes_unowned_bridges() -> Result<()> {
+        let mut f = Fixture::new();
+        let base = f._temp.path();
+        let exe = f.config.paths.game_dir.join("Trainer.exe");
+        fs::write(&exe, [])?;
+        fs::write(exe.with_file_name(PROXY), b"original")?;
+        add_companion(base, &mut f.config, &exe, true)?;
+        let id = f.config.companion_mods[0].id.clone();
+        let target = f.root.join("mods/GTA6Bridge.dll");
+        fs::write(&target, b"manual replacement")?;
+        assert!(!list(&f.config).companions[0].bridge_owned);
+        assert!(install_bridge(base, &mut f.config, &id).is_err());
+        assert!(remove_companion(base, &mut f.config, &id, true).is_err());
+        assert_eq!(fs::read(&target)?, b"manual replacement");
+        assert_eq!(Config::read_saved(base)?.unwrap().companion_mods.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn matching_manual_bridge_is_usable_but_never_owned() -> Result<()> {
+        let mut f = Fixture::new();
+        let base = f._temp.path();
+        let exe = f.config.paths.game_dir.join("Trainer.exe");
+        fs::write(&exe, [])?;
+        let source = exe.with_file_name(PROXY);
+        fs::write(&source, b"manual")?;
+        add_native(&f.config, &source)?;
+        add_companion(base, &mut f.config, &exe, true)?;
+        let listed = list(&f.config);
+        let status = &listed.companions[0];
+        assert!(status.bridge_installed && !status.bridge_owned);
+        assert!(remove_companion(base, &mut f.config, &status.entry.id, true).is_err());
+        assert_eq!(fs::read(f.root.join("mods/GTA6Bridge.dll"))?, b"manual");
+        Ok(())
+    }
+
+    #[test]
+    fn companion_save_failure_rolls_back_the_dll_change() -> Result<()> {
+        let mut f = Fixture::new();
+        let base = f._temp.path();
+        let exe = f.config.paths.game_dir.join("Trainer.exe");
+        fs::write(&exe, [])?;
+        fs::write(exe.with_file_name(PROXY), b"v1")?;
+        add_companion(base, &mut f.config, &exe, true)?;
+        let target = f.root.join("mods/GTA6Bridge.dll");
+        let id = f.config.companion_mods[0].id.clone();
+        fs::write(exe.with_file_name(PROXY), b"v2")?;
+        f.config.launch.console = "invalid".into();
+        assert!(install_bridge(base, &mut f.config, &id).is_err());
+        assert_eq!(fs::read(&target)?, b"v1");
+        Ok(())
+    }
+
+    #[test]
+    fn root_xinput_moves_once_without_overwriting_or_moving_vise() -> Result<()> {
+        let f = Fixture::new();
+        let source = f.root.join(PROXY);
+        fs::write(&source, b"manual")?;
+        assert!(list(&f.config).root_xinput);
+        move_root_xinput(&f.config)?;
+        assert!(!source.exists());
+        let target = f.root.join("mods/GTA6Bridge.dll");
+        assert_eq!(fs::read(&target)?, b"manual");
+        fs::write(&source, b"manual")?;
+        move_root_xinput(&f.config)?;
+        assert!(!source.exists());
+        fs::write(&source, b"another")?;
+        assert!(move_root_xinput(&f.config).is_err());
+        assert_eq!(fs::read(&source)?, b"another");
+        assert_eq!(fs::read(&target)?, b"manual");
+        fs::remove_file(&target)?;
+        f.install_vise();
+        assert!(!list(&f.config).root_xinput);
+        assert!(move_root_xinput(&f.config).is_err());
+        assert!(source.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn native_add_renames_xinput_and_rejects_unsafe_paths() -> Result<()> {
+        let f = Fixture::new();
+        let dir = &f.config.paths.game_dir;
+        let source = dir.join("XINPUT1_4.DLL");
+        fs::write(&source, b"proxy")?;
+        assert_eq!(add_native(&f.config, &source)?, "GTA6Bridge.dll");
+        assert!(source.exists() && !f.root.join(PROXY).exists());
+        assert_eq!(fs::read(f.root.join("mods/GTA6Bridge.dll"))?, b"proxy");
+        assert!(add_native(&f.config, &source).is_err());
+        assert!(inspect_companion(&source).is_err());
+        for file in [
+            "tool.bat.txt",
+            "link.lnk",
+            "leek_build.exe",
+            "bad.ps1",
+            crate::config::GAME_EXE,
+        ] {
+            let path = dir.join(file);
+            fs::write(&path, [])?;
+            assert!(inspect_companion(&path).is_err());
+            assert!(add_native(&f.config, &path).is_err());
+        }
+        fs::write(dir.join("ok.bat"), [])?;
+        assert!(inspect_companion(&dir.join("../game/ok.bat")).is_err());
+        assert!(inspect_companion(Path::new("relative.cmd")).is_err());
+        assert!(inspect_companion(&dir.join("missing.exe")).is_err());
+        assert!(inspect_companion(&dir.join("ok.bat:stream.exe")).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_companion_preserves_unicode_spaces_and_literal_shell_characters() -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("Тест %PATH% & ! (мод)");
+        fs::create_dir(&dir)?;
+        for file in ["Пуск меню.bat", "Пуск меню.cmd"] {
+            let path = dir.join(file);
+            fs::write(&path, b"@echo success>result.txt\r\n")?;
+            let entry = inspect_companion(&path)?;
+            assert!(!dir.join("result.txt").exists());
+            let result = companion::companion_command(&entry)?
+                .creation_flags(0x0800_0000)
+                .output()?;
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(fs::read(dir.join("result.txt"))?, b"success\r\n");
+            fs::remove_file(dir.join("result.txt"))?;
+        }
+        Ok(())
     }
 
     #[test]

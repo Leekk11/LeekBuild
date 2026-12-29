@@ -52,6 +52,7 @@ function signatureFields(hw: Hardware | undefined, launch: LaunchOptions, v: Val
       ? v.neural_rendering_passes : '1x',
     bvhQuality: v.bvh_quality ?? 'default', vehicleMaxTextureQuality: v.vehicle_max_texture_quality ?? 'default',
     proDetail: launch.console === 'series-x' && v.bvh_quality === 'ultra' && v.vehicle_max_texture_quality === 'ultra',
+    lowVramDetail: launch.console === 'series-s' && v.volumetrics_quality === 'low' && v.reflection_quality === 'low',
   }
 }
 
@@ -117,6 +118,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   if (amd) base += m.amd[tier]
   if (s.textureDetail === '1 level down') base -= m.texture_one[tier]
   if (s.textureDetail === '2 levels down') base -= m.texture_two[tier]
+  if (s.lowVramDetail) base -= tier === 0 ? 350 : 500
   if (s.streamBudget > 0) {
     const auto = autoStreamMiB(hw?.vramBytes ?? 0, budget, linux && nvidia, x)
     base += clamp(round((s.streamBudget - auto) * m.stream_percent / 100), m.stream_min, m.stream_max)

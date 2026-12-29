@@ -776,6 +776,70 @@ pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges
 }
 
+#[inline]
+pub(crate) fn exact_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_EXACT_BATCH"))
+}
+
+/// Only merge touching or intersecting requests for the same shadow and
+/// flush. A gap may belong to the GPU, and must never be read here.
+pub(crate) fn push_exact(out: &mut Vec<(usize, usize)>, (a, b): (usize, usize), batch: bool) {
+    if batch && a < b && let Some((from, to)) = out.last_mut()
+        && *from < *to && a <= *to && *from <= b
+    {
+        *from = (*from).min(a);
+        *to = (*to).max(b);
+    } else {
+        out.push((a, b));
+    }
+}
+
+fn exact_ranges(mut ranges: Vec<(usize, usize)>, start: usize, end: usize, batch: bool) -> Vec<(usize, usize)> {
+    if matches!(&ranges[..], &[(a, b)] if a < b && a >= start && b <= end) {
+        return ranges;
+    }
+    if !batch {
+        return joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect());
+    }
+    ranges.retain_mut(|(a, b)| {
+        *a = (*a).max(start);
+        *b = (*b).min(end);
+        *a < *b
+    });
+    joined(ranges)
+}
+
+#[test]
+fn v6_exact_batch_matches_clipped_union_without_copying_or_covering_gaps() {
+    let mut seed = 41u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 36) as usize
+    };
+    for n in [0, 1, 2, 17, 508, 4096] {
+        let mut all = Vec::new();
+        let mut compact = Vec::new();
+        for i in 0..n {
+            let a = if i % 4 == 0 { next() % 16384 } else { (i / 3) * 64 };
+            let r = (a, a + next() % 128);
+            push_exact(&mut all, r, false);
+            push_exact(&mut compact, r, true);
+        }
+        let ptr = compact.as_ptr();
+        let merged = exact_ranges(compact, 64, 16384, true);
+        assert_eq!(ptr, merged.as_ptr());
+        assert_eq!(merged, exact_ranges(all, 64, 16384, false));
+    }
+    let mut ranges = Vec::new();
+    for i in 0..508 {
+        push_exact(&mut ranges, (i * 64, i * 64 + 64), true);
+    }
+    push_exact(&mut ranges, (508 * 64 + 1, 509 * 64), true);
+    assert_eq!(ranges, [(0, 508 * 64), (508 * 64 + 1, 509 * 64)]);
+}
+
+
 /// A declared range of a copy in the card's memory, as the compare on the
 /// card takes it: its offsets in the copy, its first 64 KiB piece (pieces
 /// are cut at multiples of 64 KiB of title memory; piece 0 holds offset
@@ -1070,7 +1134,7 @@ pub(crate) fn outside(from: usize, to: usize, skip: Vec<(usize, usize)>) -> Vec<
     outside_ranges(&[(from, to)], skip)
 }
 
-// Tequila v0.2.0 (#641). `cut` returns disjoint requests in address order,
+// Tequila v0.2.0 (#641). `exact_ranges` returns disjoint requests in address order,
 // so a pending write need only be sorted once and retired at its right edge.
 fn outside_ranges(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
@@ -4548,19 +4612,13 @@ impl Shadow {
     /// ranges the copy holds lie (`crate::finals`).
     /// Returns the ranges after joining, the bytes copied and the bytes
     /// left alone under shader writes.
-    pub(crate) fn take_exact(&self, ranges: &[(usize, usize)]) -> (usize, usize, usize) {
+    pub(crate) fn take_exact(&self, ranges: Vec<(usize, usize)>) -> (usize, usize, usize) {
         if self.owned {
             return (0, 0, 0);
         }
         // A single in-bounds view is already sorted and clipped.
-        let cut;
-        let ranges = match ranges {
-            &[(a, b)] if a < b && a >= self.start as usize && b <= (self.start + self.len) as usize => ranges,
-            _ => {
-                cut = self.cut(ranges);
-                cut.as_slice()
-            }
-        };
+        let cut = exact_ranges(ranges, self.start as usize, (self.start + self.len) as usize, exact_batch());
+        let ranges = cut.as_slice();
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
@@ -4593,13 +4651,6 @@ impl Shadow {
             };
         }
         (count, copied, skipped)
-    }
-
-    /// `ranges` of title memory cut to the buffer, in order, those that
-    /// overlap or touch as one.
-    fn cut(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect())
     }
 
     /// The ranges shaders of a submission not yet copied back may be

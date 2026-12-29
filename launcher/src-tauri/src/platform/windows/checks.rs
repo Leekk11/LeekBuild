@@ -649,6 +649,57 @@ pub(crate) fn check_dxr(facts: &Facts, exe: Option<&Path>) -> Option<Check> {
     Some(dxr_check(&dxr, &facts.gpu, &app, &drs, repair, restore))
 }
 
+pub(crate) fn check_dev_mode() -> Check {
+    dev_mode_check(dev_mode_enabled())
+}
+
+#[cfg(windows)]
+fn dev_mode_enabled() -> bool {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+
+    let mut data = 0u32;
+    let mut size = std::mem::size_of_val(&data) as u32;
+    // SAFETY: requested type and buffer are both one DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"),
+            w!("AllowDevelopmentWithoutDevLicense"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut data).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && size == 4 && data == 1
+}
+
+#[cfg(not(windows))]
+fn dev_mode_enabled() -> bool {
+    true
+}
+
+pub(crate) fn dev_mode_check(enabled: bool) -> Check {
+    let title = "Windows Developer Mode";
+    if enabled {
+        Check::new(
+            "devmode",
+            title,
+            Status::Ok,
+            "Enabled — DirectX 12 can skip background shader re-validation stalls.",
+        )
+    } else {
+        Check::new(
+            "devmode",
+            title,
+            Status::Warn,
+            "Off. Turning on Windows Developer Mode helps DirectX 12 reduce shader stutter during gameplay (no restart needed).",
+        )
+        .fix("Turn on Developer Mode", true, false)
+    }
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts(setup_runner(&config.paths.larp_exe).ok());
@@ -658,6 +709,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks.extend(check_dxr(&facts, setup_runner(&config.paths.larp_exe).ok()));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile());
+    checks.push(check_dev_mode());
     if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
         if let Some(reason) = crate::cpu::incompatibility(exe) {
             checks.push(cpu_check(reason));
@@ -677,6 +729,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
 
 pub(crate) enum SetupFix<'a> {
     Hags,
+    DevMode,
     NvProfile(&'a Path),
     GpuPref(&'a Path),
     Shaders,
@@ -688,6 +741,7 @@ pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
         // Only through its reviewed preview (pc_setup_preview / pc_setup_apply).
         "pagefile" | "dxr" => bail!("Review this change in System first."),
         "hags" => Ok(SetupFix::Hags),
+        "devmode" => Ok(SetupFix::DevMode),
         "nvprofile" => Ok(SetupFix::NvProfile(setup_runner(exe)?)),
         "gpupref" => Ok(SetupFix::GpuPref(setup_runner(exe)?)),
         "shaders" => Ok(SetupFix::Shaders),
@@ -707,6 +761,12 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 "Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it."
                     .into(),
             )
+        }
+        SetupFix::DevMode => {
+            elevated_powershell(
+                "$p = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock'; if (-not (Test-Path $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name AllowDevelopmentWithoutDevLicense -Type DWord -Value 1",
+            )?;
+            Ok("Windows Developer Mode turned on. No restart needed.".into())
         }
         SetupFix::NvProfile(exe) => {
             if let Some(reason) = crate::cpu::incompatibility(exe) {
@@ -935,5 +995,19 @@ mod tests {
         let outer = elevated_powershell_command("Write-Host 'a' \u{2019}b");
         assert!(outer.contains("''a''"), "{outer}");
         assert!(outer.contains("\u{2019}\u{2019}b"), "{outer}");
+    }
+
+    #[test]
+    fn dev_mode_check_flags_disabled_without_requiring_reboot() {
+        let on = dev_mode_check(true);
+        assert_eq!(on.id, "devmode");
+        assert_eq!(on.status, Status::Ok);
+        assert!(on.fix.is_none());
+        let off = dev_mode_check(false);
+        assert_eq!(off.id, "devmode");
+        assert_eq!(off.status, Status::Warn);
+        assert!(off.fix.is_some());
+        assert!(off.admin);
+        assert!(!off.reboot);
     }
 }

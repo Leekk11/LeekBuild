@@ -1,5 +1,6 @@
 import { icons } from './controls'
 import { t } from './i18n'
+import copy from './locales/en'
 import { esc, renderSwitch } from './ui'
 
 type ModFile = { name: string; enabled: boolean; conflict: boolean }
@@ -8,7 +9,15 @@ type Vise = {
   enabled: boolean; canToggle: boolean; pluginsDir: string; scriptsDir: string
   watch: boolean; plugins: ModFile[]; scripts: ModFile[]
 }
+export interface CompanionMod {
+  id: string; name: string; launcher_path: string; auto_launch: boolean; bridge_source: string | null
+}
+export interface CompanionStatus extends CompanionMod {
+  bridgeInstalled: boolean; bridgeOwned: boolean; bridgeInactive: boolean
+}
 export interface ModList {
+  companions: CompanionStatus[]
+  rootXinput: boolean
   folders: { path: string; exists: boolean; default: boolean; fromEnv: boolean }[]
   mods: NativeMod[]
   noMods: boolean
@@ -21,9 +30,10 @@ export interface ModList {
 export type ModChange =
   | { kind: 'native' | 'vise' }
   | { kind: 'file'; path: string }
+  | { kind: 'companion'; id: string }
   | { kind: 'plugin' | 'script'; name: string }
 
-export function renderMods(list: ModList | undefined, extra: string, nativeOff: boolean, busy: boolean) {
+export function renderMods(list: ModList | undefined, extra: string, nativeOff: boolean, busy: boolean, playing = false) {
   const refresh = `<button type="button" class="btn" id="mods-refresh" data-action="mods-refresh">${icons.refresh}${esc(t('Refresh'))}</button>`
   if (!list) return refresh
   const openButton = (kind: string, label: string, style = '') =>
@@ -69,6 +79,39 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${group('script', vise.scriptsDir, vise.scripts)}
       ${vise.scripts.length ? `<p class="mod-note">${esc(t('Scripts require vise-luau.asi.'))} ${vise.watch ? '' : esc(t('Live reload is off.'))}</p>` : ''}
     </section>` : ''
+  const lock = busy ? ' disabled' : ''
+  const companionRows = (list.companions ?? []).map(item => {
+    const button = (action: string, label: string, icon = '', style = '', locked = busy) =>
+      `<button type="button" class="btn sm ${style}" id="mods-${action}-${esc(item.id)}" data-action="mods-${action}" data-id="${esc(item.id)}"${locked ? ' disabled' : ''}>${icon}${esc(label)}</button>`
+    const inactive = item.bridgeInactive || disabled
+    const status = item.bridgeInstalled
+      ? `<span class="bridge-badge${inactive ? ' inactive' : ''}">${esc(t(inactive ? copy.inactive : copy.installed))}</span>`
+      : item.bridge_source ? '' : `<small class="mod-path">${esc(t(copy.noBridge))}</small>`
+    return `<article class="companion-item">
+      <div><strong><bdi>${esc(item.name)}</bdi></strong><bdi class="mod-path" dir="ltr">${esc(item.launcher_path)}</bdi></div>
+      <div class="mod-buttons">${status}
+        ${item.bridge_source && (!item.bridgeInstalled || item.bridgeOwned) ? button('bridge', t(item.bridgeInstalled ? copy.update : copy.install), '', 'ghost') : ''}
+      </div>
+      ${row(t(copy.auto), { kind: 'companion', id: item.id }, item.auto_launch, disabled && item.auto_launch ? paused : '')}
+      <div class="mod-buttons">
+        ${button('launch', t(copy.launch), icons.play, 'primary', busy && !playing)}
+        ${button('folder', t('Folder'), icons.folder, 'ghost', false)}
+        ${button('remove', t('Delete'), icons.trash, 'ghost')}
+      </div>
+    </article>`
+  }).join('')
+  const companions = `<section class="companion-panel" aria-labelledby="companion-title">
+    <div class="mod-head">
+      <div><h2 id="companion-title">${esc(t(copy.title))}</h2>
+        <p>${esc(t(disabled ? copy.noAuto : copy.help))}</p></div>
+      <button type="button" class="btn sm" id="mods-add-companion" data-action="mods-add-companion"${lock}>${icons.mods}${esc(t(copy.addTool))}</button>
+    </div>
+    ${companionRows}
+  </section>`
+  const rootWarning = list.rootXinput ? `<div class="mod-warning mod-head" role="alert">
+    <p>${esc(t(copy.rootWarning))}</p>
+    <button type="button" class="btn sm" id="mods-move" data-action="mods-move"${lock}>${esc(t(copy.move))}</button>
+  </div>` : ''
   const on = list.mods.filter(file => file.enabled && !file.conflict && !file.shadowed).length
   return `<div class="mods-page">
     <div class="page-head">
@@ -78,11 +121,13 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
     </div>
     <div class="page-cols"><div class="page-main mod-list">
     ${busy ? `<p class="callout" role="status">${esc(t('Stop the current operation before changing mods.'))}</p>` : ''}
+    ${rootWarning}
     ${list.warnings.length ? `<details class="mod-warning"><summary>${esc(t('Check your mod folders.'))}</summary>
       ${list.warnings.map(warning => `<bdi class="mod-path">${esc(warning)}</bdi>`).join('')}</details>` : ''}
     <section class="mod-group${disabled ? ' is-off' : ''}">
       ${list.folders.length ? native : `<p class="mod-note">${esc(t('Check the game folder and Leek Build core in Settings → Launcher → Folders.'))}</p>`}
     </section>
+    ${companions}
     ${visePanel}
     <div class="mod-folder extra-folder">
       <div><strong>${esc(t('Extra mods folder'))}</strong>
@@ -99,7 +144,8 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
     </div>
     <aside class="side-card">
       <h2>${esc(t('Add a mod'))}</h2>
-      <p>${esc(t('Only add mods you trust. Copy .dll or .asi files directly into the mods folder.'))}</p>
+      <p>${esc(t(copy.nativeHelp))}</p>
+      <button type="button" class="btn primary" id="mods-add-native" data-action="mods-add-native"${lock}>${icons.mods}${esc(t('Add a mod'))}</button>
       ${list.folders.some(dir => dir.default) ? openButton('default', t('Open mods folder')) : ''}
       ${refresh}
     </aside></div>

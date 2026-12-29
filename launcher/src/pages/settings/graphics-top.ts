@@ -37,7 +37,8 @@ export function renderGraphicsTop(fit: ConfigFit): string {
     hw?.vramBytes ? `${formatBytes(hw.vramBytes)} VRAM` : '',
     hw?.logicalCores ? `${hw.logicalCores}T CPU` : '',
   ].filter(Boolean).join(' · ')
-  const appVer = state.boot?.appVersion || '1.1.1'
+  const appVer = state.boot?.appVersion || '1.1.5'
+  const lowVramCard = (hw?.vramBytes ?? 0) > 0 && (hw?.vramBytes ?? 0) < 8.5 * 2 ** 30
   return `<div class="verdict lb-hero">
       <div class="lb-hero-grid" aria-hidden="true"></div>
       <svg class="lb-hero-skyline" viewBox="0 0 340 120" fill="none" aria-hidden="true">
@@ -54,7 +55,7 @@ export function renderGraphicsTop(fit: ConfigFit): string {
       </div>
     </div>
     <div class="looks" role="radiogroup" aria-label="${tx('Quality preset')}">
-      ${presets.map(item => `<button type="button" class="look" role="radio" id="graphics-${item.id}"
+      ${presets.map(item => `<button type="button" class="look${item.id === 'low-vram' && lowVramCard && item !== current ? ' is-recommended' : ''}" role="radio" id="graphics-${item.id}"
         data-action="graphics-preset" data-profile="${item.id}" aria-checked="${item === current}"
         tabindex="${item === entry ? 0 : -1}"${pending ? ' disabled' : ''}>${art(item.id)}<span>${tx(item.label)}</span></button>`).join('')}
       <span class="look custom" role="radio" data-profile="custom" aria-disabled="true"
@@ -90,7 +91,7 @@ function drawArt(): void {
     const context = canvas.getContext('2d')
     const id = canvas.dataset.art!
     const size = canvas.width
-    const grid = id === 'max-fps' ? 11 : id === 'performance' ? 20 : size
+    const grid = id === 'low-vram' ? 8 : id === 'max-fps' ? 11 : id === 'performance' ? 20 : size
     const source = document.createElement('canvas')
     source.width = source.height = grid
     const draw = source.getContext('2d', { willReadFrequently: grid < size })

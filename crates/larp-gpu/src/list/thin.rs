@@ -1359,6 +1359,7 @@ fn stream_pressure() -> Pressure {
 /// Publication is shared, but the return value still controls only the
 /// legacy reader boost. DirectStorage owns its independent priority policy.
 pub fn update_dstorage_pressure(waiting: usize, oldest: Option<std::time::Instant>, urgent: bool) -> bool {
+    crate::frame::mip_limits::report_reads(waiting, urgent);
     if stream_enabled() {
         let bus = stream();
         bus.publish(waiting, oldest.map_or(0, stream_ms), urgent);
@@ -2420,14 +2421,15 @@ fn wake_on(work: &Condvar, wake_count: usize) {
 
 /// Optional per-submission wall times. Worker activity can overlap every
 /// interval. This cannot by itself attribute time to the GPU or driver.
-fn trace_us() -> u64 {
-    static US: OnceLock<u64> = OnceLock::new();
-    *US.get_or_init(|| {
-        std::env::var("LARP_THIN_TRACE_MS")
+fn trace_settings() -> &'static (u64, Option<&'static crate::host::hitch_detail::Totals>) {
+    static SETTINGS: OnceLock<(u64, Option<&crate::host::hitch_detail::Totals>)> = OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        let us = std::env::var("LARP_THIN_TRACE_MS")
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .unwrap_or(0)
-            .saturating_mul(1_000)
+            .saturating_mul(1_000);
+        (us, crate::host::hitch_detail::enabled())
     })
 }
 
@@ -2634,7 +2636,7 @@ impl Recording {
         Recording {
             kind,
             inner: Mutex::new(Inner {
-                trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
+                trace: RecordingTrace::configured(),
                 ..Inner::default()
             }),
             done: AtomicBool::new(false),
@@ -3423,10 +3425,14 @@ fn front<'a>(this: This) -> &'a mut Front {
     unsafe { (*this.cast_mut().cast::<List>()).thin.get_mut() }.unwrap_or_else(|e| e.into_inner())
 }
 
-fn locked_front<'a>(this: This) -> MutexGuard<'a, Front> {
+fn front_mutex<'a>(this: This) -> &'a Mutex<Front> {
     // SAFETY: a live front. Serialize only this list's handoff, and release
     // the guard before waiting for translation or touching another front.
-    held(unsafe { &(*this.cast::<List>()).thin })
+    unsafe { &(*this.cast::<List>()).thin }
+}
+
+fn locked_front<'a>(this: This) -> MutexGuard<'a, Front> {
+    held(front_mutex(this))
 }
 
 /// Whether `this` is a title list whose calls are written down.
@@ -3534,6 +3540,13 @@ fn prefix_flush() -> bool {
     *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_PREFIX_FLUSH").ok().as_deref()))
 }
 
+type PendingRanks = crate::host::FastMap<usize, usize>;
+
+fn indexed_claims() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_THIN_CLAIM"))
+}
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
@@ -3541,7 +3554,7 @@ fn promote_pending(
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
     workers_first: bool,
-) -> (Option<Arc<Recording>>, usize) {
+) -> (Option<Arc<Recording>>, usize, PendingRanks) {
     let reserve = Reserve::ours();
     promote_pending_under(pending, queue, by_size, workers_first, reserve, || reserve.room_now())
 }
@@ -3557,7 +3570,7 @@ fn promote_pending_under(
     workers_first: bool,
     reserve: Reserve,
     room: impl FnOnce() -> Room,
-) -> (Option<Arc<Recording>>, usize) {
+) -> (Option<Arc<Recording>>, usize, PendingRanks) {
     let wake = |ready: &ReadyQueue, promoted: usize| {
         if reserve.constrained() { ready.takers(room) } else { promoted.min(ready.idle) }
     };
@@ -3590,12 +3603,12 @@ fn promote_pending_under(
             ready.queue.push_front(rec);
             remaining += 1;
         }
-        return (first, wake(&ready, remaining));
+        return (first, wake(&ready, remaining), ranks);
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
     if ready.queue.is_empty() {
-        return (None, 0);
+        return (None, 0, PendingRanks::default());
     }
     for rec in pending {
         if !rec.done()
@@ -3612,7 +3625,7 @@ fn promote_pending_under(
         ready.queue.push_front(r);
     }
     let wake = wake(&ready, remaining);
-    (first, wake)
+    (first, wake, PendingRanks::default())
 }
 
 // Only remove a live queue entry from this batch. Running jobs can
@@ -3621,6 +3634,7 @@ fn promote_pending_under(
 fn claim_pending(
     ready: &mut VecDeque<Arc<Recording>>,
     pending: &[Arc<Recording>],
+    ranks: Option<&PendingRanks>,
     smallest: bool,
     active: usize,
     workers: usize,
@@ -3633,6 +3647,16 @@ fn claim_pending(
     if smallest && let Some(lightest) = pending.iter().min_by_key(|r| r.remaining_work())
         && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, lightest))
     {
+        return ready.remove(pos);
+    }
+    // A running or chained lightest job is absent from READY. Avoid an
+    // O(pending * ready) search under the admission mutex. Batch::slots
+    // pins the original identities. retain(!done) preserves their rank.
+    if smallest && let Some(ranks) = ranks {
+        let (pos, _) = ready.iter().enumerate().filter_map(|(pos, rec)| {
+            let rank = *ranks.get(&(Arc::as_ptr(rec) as usize))?;
+            (!rec.done()).then(|| (pos, (rec.remaining_work(), rank)))
+        }).min_by_key(|&(_, key)| key)?;
         return ready.remove(pos);
     }
     let mut best = None;
@@ -3940,7 +3964,7 @@ struct Batch {
     placer: u64,
     lists: usize,
     began: std::time::Instant,
-    closed_us: u64,
+    times: Option<Box<trace::BatchTimes>>,
 }
 
 impl Drop for Batch {
@@ -3973,7 +3997,24 @@ impl Batch {
     ///
     /// `order`: the submission's turn to place its recordings ([`Order`]).
     fn close(lists: &[This], urgent: bool, order: &Order) -> Self {
+        let (threshold, detail) = *trace_settings();
+        if detail.is_some() && urgent {
+            Self::close_inner::<true>(lists, urgent, order, true)
+        } else {
+            Self::close_inner::<false>(lists, urgent, order, threshold != 0 || detail.is_some())
+        }
+    }
+
+    fn close_inner<const MEASURE_FRONT: bool>(lists: &[This], urgent: bool, order: &Order, timed: bool) -> Self {
         let began = std::time::Instant::now();
+        let mut times = timed.then(Box::<trace::BatchTimes>::default);
+        let mut lock = |list| {
+            if MEASURE_FRONT {
+                times.as_mut().unwrap().front(list)
+            } else {
+                locked_front(list)
+            }
+        };
         let prioritize = urgent && early_priority();
         let mut priority = None;
         let mut out = Vec::with_capacity(lists.len());
@@ -3986,7 +4027,7 @@ impl Batch {
         if prioritize && lists.len() > 1 {
             for &l in lists {
                 if is_front(l)
-                    && let Some(r) = &locked_front(l).recording
+                    && let Some(r) = &lock(l).recording
                     && !r.done()
                 {
                     priority.get_or_insert_with(Submission::begin);
@@ -4009,7 +4050,7 @@ impl Batch {
                 slots.push(None);
                 continue;
             }
-            let mut front = locked_front(l);
+            let mut front = lock(l);
             // Workers may take work while this loop closes the rest of the batch.
             if prioritize && let Some(r) = &front.recording && !r.done() {
                 priority.get_or_insert_with(Submission::begin);
@@ -4040,7 +4081,7 @@ impl Batch {
             for before in slots[..slot].iter().flatten() {
                 before.wait(true);
             }
-            locked_front(l).release_rr();
+            lock(l).release_rr();
         }
         // Its order is known from here: which of its recordings share lists.
         let (placer, placed) = if carriers::on() {
@@ -4051,8 +4092,10 @@ impl Batch {
         } else {
             (0, Placed::apart())
         };
-        let closed_us = if trace_us() != 0 { began.elapsed().as_micros() as u64 } else { 0 };
-        Batch { out, slots, pending, priority, placed, placer, lists: lists.len(), began, closed_us }
+        if let Some(t) = &mut times {
+            t.closed_us = began.elapsed().as_micros() as u64;
+        }
+        Batch { out, slots, pending, priority, placed, placer, lists: lists.len(), began, times }
     }
 
     /// Places the recordings of a submission that no thread has begun
@@ -4219,8 +4262,8 @@ impl Batch {
     /// thread may translate queued lists itself. That needs a stack a pipeline
     /// can be made on (`crate::pipeline::worker_builder`).
     fn finish(&mut self, mut send: Option<impl FnOnce(&[This])>, steal: bool) -> Vec<This> {
-        let Batch { out, slots, pending, priority, placed, placer: _, lists, began, closed_us } = self;
-        let (lists, began, closed_us) = (*lists, *began, *closed_us);
+        let Batch { out, slots, pending, priority, placed, placer: _, lists, began, times } = self;
+        let (lists, began) = (*lists, *began);
         let mut out = std::mem::take(out);
         let thin_t0 = if steal { began } else { std::time::Instant::now() };
         // It became the next to be sent: what [`Self::close`] left out.
@@ -4232,7 +4275,7 @@ impl Batch {
         }
         let mut prefix = Prefix::default();
         let mut send_us = 0;
-        let threshold = trace_us();
+        let (threshold, detail) = *trace_settings();
         let by_size = largest_first();
         let demand_boost = priority_mode() == PriorityMode::Demand;
         let mut inline_us = 0u64;
@@ -4261,12 +4304,13 @@ impl Batch {
             // including speculative work uncapped by this deferred submission.
             // Rollback retains the original eager first claim.
             let smallest = steal_smallest();
-            let (mut first, wake) = promote_pending(pending, &READY, by_size, smallest || !steal);
+            let (mut first, wake, ranks) = promote_pending(pending, &READY, by_size, smallest || !steal);
             wake_workers(wake);
+            let ranks = (!ranks.is_empty() && steal && smallest && indexed_claims()).then_some(ranks);
             // Held recordings of less than a chunk between them: translated
             // here, sooner than a thread of ours wakes for them.
             if steal && first.is_none() && (1..=CHUNK as u64).contains(&placed.free_words) {
-                first = claim_pending(&mut held(&READY).queue, pending, false, 0, 0);
+                first = claim_pending(&mut held(&READY).queue, pending, None, false, 0, 0);
             }
             // Drain all remaining incomplete recordings: prefer stealing any
             // queued item in this batch over sleeping on an in-flight item.
@@ -4294,7 +4338,11 @@ impl Batch {
                         }
                         let start = std::time::Instant::now();
                         flush(&out[..prefix.written]);
-                        send_us = start.elapsed().as_micros() as u64;
+                        let end = std::time::Instant::now();
+                        send_us = (end - start).as_micros() as u64;
+                        if let Some(t) = times.as_mut() {
+                            t.sent = Some((start, end));
+                        }
                     }
                 }
                 if let Some(rec) = first.take() {
@@ -4308,7 +4356,7 @@ impl Batch {
                         // With no queued work, only a timed-out wait needs a rescan.
                         check_ready = smallest && !ready.queue.is_empty();
                         claim_pending(
-                            &mut ready.queue, pending, smallest,
+                            &mut ready.queue, pending, ranks.as_ref(), smallest,
                             ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
                         )
                     };
@@ -4403,9 +4451,14 @@ impl Batch {
         out.truncate(prefix.written);
         // (Its recordings stay its own until it is dropped, which whoever
         // submits does once the queue has taken these lists: [`Placing`].)
-        let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
+        let end = std::time::Instant::now();
+        let total_us = ((end - thin_t0).as_micros() as u64).saturating_sub(send_us);
         crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+        if let (Some(t), Some(detail)) = (times.as_ref(), detail) {
+            detail.thin(t.sample(slots, thin_t0, end));
+        }
         if threshold != 0 && total_us >= threshold {
+            let closed_us = times.as_ref().map_or(0, |t| t.closed_us);
             tracing::info!(
                 total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
                 lists,
@@ -6386,7 +6439,7 @@ mod scheduler_tests {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
             let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3, ..ReadyQueue::new() });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, by_size, false);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
             for (got, want) in pending.iter().zip(expected) {
@@ -6434,17 +6487,17 @@ mod scheduler_tests {
             let other = job(false);
             let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n, ..ReadyQueue::new() });
             held(&queue).queue.push_front(other.clone());
-            let (first, wake) = promote_pending(&mut pending, &queue, true, true);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, true, true);
             assert!(first.is_none());
             assert_eq!(wake, n);
             let ready = &mut held(&queue).queue;
-            assert!(claim_pending(ready, &pending, true, 5, 6).is_none());
+            assert!(claim_pending(ready, &pending, None, true, 5, 6).is_none());
             assert!(Arc::ptr_eq(&take_ready(ready, true, true).unwrap(), jobs.last().unwrap()));
             for expected in &jobs[..2] {
-                assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 6, 6).unwrap(), expected));
+                assert!(Arc::ptr_eq(&claim_pending(ready, &pending, None, true, 6, 6).unwrap(), expected));
             }
             // Even if every spawn failed, the submitter makes progress.
-            while claim_pending(ready, &pending, true, 0, 0).is_some() {}
+            while claim_pending(ready, &pending, None, true, 0, 0).is_some() {}
             assert_eq!(ready.len(), 1);
             assert!(Arc::ptr_eq(&ready[0], &other));
         }
@@ -6466,13 +6519,47 @@ mod scheduler_tests {
             });
             start.wait();
             let mut claims: Vec<_> = std::iter::from_fn(|| {
-                claim_pending(&mut held(&ready), &jobs, true, 1, 1)
+                claim_pending(&mut held(&ready), &jobs, None, true, 1, 1)
             }).collect();
             claims.extend(worker.join().unwrap());
             claims
         });
         assert_eq!(claims.len(), jobs.len());
         assert!(jobs.iter().all(|r| claims.iter().filter(|c| Arc::ptr_eq(c, r)).count() == 1));
+    }
+
+    #[test]
+    fn v6_indexed_steal_matches_scan_when_lightest_is_running() {
+        // Duplicate slots, ties, a carrier chain, busy owners and an unrelated queue tail.
+        let jobs: Vec<_> = (0..64).map(|i| {
+            let r = job(true);
+            r.handed_words.store(1 + i % 5, Relaxed);
+            r.chain_words.store(i % 3, Relaxed);
+            r
+        }).collect();
+        for by_size in [false, true] {
+            let mut pending = jobs[..48].to_vec();
+            pending.extend_from_slice(&jobs[12..20]);
+            let pool = Mutex::new(ReadyQueue {
+                queue: jobs.iter().rev().filter(|r| r.remaining_work() > 1).cloned().collect(),
+                ..ReadyQueue::new()
+            });
+            let (_, _, ranks) = promote_pending(&mut pending, &pool, by_size, true);
+            assert_eq!(ranks.len(), 48);
+            let mut fast = held(&pool).queue.clone();
+            fast.rotate_right(13);
+            let mut slow = fast.clone();
+            assert!(claim_pending(&mut fast, &pending, Some(&ranks), true, 5, 6).is_none());
+            loop {
+                let a = claim_pending(&mut slow, &pending, None, true, 6, 6);
+                let b = claim_pending(&mut fast, &pending, Some(&ranks), true, 6, 6);
+                assert_eq!(a.as_ref().map(Arc::as_ptr), b.as_ref().map(Arc::as_ptr));
+                let Some(taken) = a else { break };
+                pending.retain(|r| !Arc::ptr_eq(r, &taken));
+            }
+            assert!(!fast.is_empty());
+            assert!(fast.iter().all(|r| !ranks.contains_key(&(Arc::as_ptr(r) as usize))));
+        }
     }
 
     #[test]
@@ -6495,7 +6582,7 @@ mod scheduler_tests {
                 idle: 4,
                 ..ReadyQueue::new()
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, by_size, false);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -6541,7 +6628,7 @@ mod scheduler_tests {
                             hits.push_back(expected.remove(i).unwrap());
                         }
                     }
-                    let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
+                    let (first, wake, _) = promote_pending(&mut pending, &queue, by_size, false);
                     assert_eq!(first.as_ref().map(Arc::as_ptr), hits.pop_front().as_ref().map(Arc::as_ptr));
                     assert_eq!(wake, idle.min(hits.len()));
                     hits.append(&mut expected);
@@ -6590,7 +6677,7 @@ mod scheduler_tests {
             idle: 1,
             ..ReadyQueue::new()
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true, false);
+        let (first, wake, _) = promote_pending(&mut pending, &queue, true, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);
@@ -7966,19 +8053,19 @@ mod reserve_tests {
             // Not marked (no early priority, which the cap needs): the cap keeps them.
             let mut pending = own.clone();
             held(&queue).queue.retain(|r| !r.demanded());
-            let (first, wake) = promote_pending_under(&mut pending, &queue, by_size, true, cap, || cap.room(6, Calm));
+            let (first, wake, _) = promote_pending_under(&mut pending, &queue, by_size, true, cap, || cap.room(6, Calm));
             assert!(first.is_none());
             assert_eq!(wake, 0);
             assert_eq!(ids(&held(&queue).queue)[..2], own.each_ref().map(id));
-            let (_, wake) = promote_pending_under(&mut pending, &queue, by_size, true, off, || unreachable!());
+            let (_, wake, _) = promote_pending_under(&mut pending, &queue, by_size, true, off, || unreachable!());
             assert_eq!(wake, 2, "as before");
         }
         own.iter().for_each(|r| r.required.store(true, Release));
         let mut pending = own.clone();
-        let (first, wake) = promote_pending_under(&mut pending, &queue, true, true, cap, || cap.room(6, Calm));
+        let (first, wake, _) = promote_pending_under(&mut pending, &queue, true, true, cap, || cap.room(6, Calm));
         assert!(first.is_none());
         assert_eq!(wake, 2, "a submission's own, past the cap");
-        let (first, wake) = promote_pending_under(&mut pending, &queue, true, false, cap, || cap.room(6, Calm));
+        let (first, wake, _) = promote_pending_under(&mut pending, &queue, true, false, cap, || cap.room(6, Calm));
         assert!(first.is_some());
         assert_eq!(wake, 1, "one is the submitting thread's");
     }
@@ -8475,7 +8562,7 @@ mod reserve_tests {
                         pool.submitting.fetch_add(1, AcqRel);
                         let mut pending = vec![recordings[5].clone(), recordings[7].clone()];
                         pending.iter().for_each(|r| r.required.store(true, Release));
-                        let (first, wake) =
+                        let (first, wake, _) =
                             promote_pending_under(&mut pending, &pool.queue, true, true, pool.reserve, || pool.room());
                         assert!(first.is_none());
                         assert_eq!(wake, 2);
@@ -10633,7 +10720,7 @@ mod carrier_tests {
             placer: 2,
             lists: 2,
             began: std::time::Instant::now(),
-            closed_us: 0,
+            times: None,
         };
         let (named, lists) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -10769,7 +10856,7 @@ mod carrier_tests {
             placer: 1,
             lists: 1,
             began: std::time::Instant::now(),
-            closed_us: 0,
+            times: None,
         };
         assert_eq!(batch.finish(None::<fn(&[This])>, false), [tail.back()]);
         // Named, not taken yet: the recording is still this submission's.
@@ -10821,7 +10908,7 @@ mod carrier_tests {
             placer: 2,
             lists: 3,
             began: std::time::Instant::now(),
-            closed_us: 0,
+            times: None,
         };
         let (sent, sends) = std::sync::mpsc::channel();
         let (named, lists) = std::sync::mpsc::channel();

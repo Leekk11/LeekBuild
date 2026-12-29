@@ -66,6 +66,58 @@ test('busy state prevents changes but leaves browsing and refresh available', ()
   assert.match(renderMods({ ...list, vise: null, mods: [] }, '', false, false), /No native mods found/)
 })
 
+test('companion controls show localized paths, ownership and the root XInput warning', async () => {
+  globalThis.document = { documentElement: {} }
+  const list = fixture()
+  list.noMods = false
+  list.rootXinput = true
+  list.companions = [{ id: 'menu-7', name: '<Menu>&', launcher_path: 'C:\\Моды & tools\\menu.cmd',
+    auto_launch: true, bridge_source: 'xinput1_4.dll', bridgeInstalled: true, bridgeOwned: true }]
+  try {
+    for (const lang of ['ru', 'en']) {
+      await setLanguage(lang)
+      const html = renderMods(list, '', false, false)
+      assert.match(html, /&lt;Menu&gt;&amp;/)
+      assert.doesNotMatch(html, /<Menu>|<script>/)
+      assert.ok(html.includes('C:\\Моды &amp; tools\\menu.cmd'))
+      assert.ok(html.includes(lang === 'ru' ? 'Мост mods\\GTA6Bridge.dll установлен ✓' : 'Bridge mods\\GTA6Bridge.dll installed ✓'))
+      assert.ok(html.includes(lang === 'ru' ? 'Перенести в mods\\GTA6Bridge.dll' : 'Move to mods\\GTA6Bridge.dll'))
+      assert.ok(html.includes(lang === 'ru' ? 'Запускать с игрой' : 'Launch with the game'))
+      for (const action of ['launch', 'folder', 'remove', 'bridge']) {
+        assert.ok(html.includes('data-action="mods-' + action + '" data-id="menu-7"'))
+      }
+      const toggle = inputs(html).find(input => input.includes('menu-7'))
+      assert.match(toggle, / checked/)
+      const key = toggle.match(/data-mod="([^"]+)"/)[1]
+      assert.deepEqual(JSON.parse(decodeURIComponent(key)), { kind: 'companion', id: 'menu-7' })
+    }
+  } finally { await setLanguage('en') }
+})
+
+test('companions remain launchable during Play while bridge and list edits stay locked', () => {
+  const list = fixture()
+  list.companions = [{ id: 'menu', name: 'Trainer', launcher_path: 'menu.exe', bridge_source: 'myBridge.dll' }]
+  const html = renderMods(list, '', false, true, true)
+  assert.match(html, /Install bridge/)
+  assert.match(html, /Automatic launch is paused/)
+  assert.match(html, /data-action="mods-launch" data-id="menu">/)
+  assert.match(html, /data-action="mods-folder" data-id="menu">/)
+  for (const action of ['add-native', 'add-companion', 'bridge', 'remove']) {
+    assert.match(html, new RegExp('data-action="mods-' + action + '"[^>]* disabled'))
+  }
+  assert.ok(inputs(html).every(input => input.includes(' disabled')))
+  assert.doesNotMatch(html, /data-action="mods-move"/)
+})
+
+test('the Russian catalog covers every English companion string with matching placeholders', async () => {
+  const { default: english } = await import('../src/locales/en.ts')
+  const { default: russian } = await import('../src/locales/ru.ts')
+  for (const source of Object.values(english)) {
+    assert.ok(russian[source]?.trim(), source)
+    assert.deepEqual(russian[source].match(/\{\d+\}/g), source.match(/\{\d+\}/g))
+  }
+})
+
 const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg', 'fsr', 'xess']
   .map(id => ({ id, status: 'Verified' }))
 const settings = { upscaler: 'default', generator: 'default', generation: 'off', int8: false, rr: 'off', unlocker: false, frameWarp: 'off' }

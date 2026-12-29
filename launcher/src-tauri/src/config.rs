@@ -265,6 +265,8 @@ pub struct Config {
     #[cfg(target_os = "linux")]
     pub(crate) linux: crate::platform::Options,
     pub paths: Paths,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_mods: Vec<crate::mods::CompanionMod>,
     pub launch: LaunchOptions,
     // Missing on disk means a pre-0.9.0 save, even though new configs start migrated.
     #[serde(default, rename = "rainFixDefaultV090")]
@@ -286,6 +288,7 @@ impl Default for Config {
             #[cfg(target_os = "linux")]
             linux: Default::default(),
             paths: Paths::default(),
+            companion_mods: Vec::new(),
             launch: LaunchOptions::default(),
             rain_fix_default_v090: true,
             active_profile: "Default".into(),
@@ -555,6 +558,16 @@ impl Config {
                 Ok(Self::initial(base))
             },
         }
+    }
+
+    // Only the companion commands edit this list. A stale webview snapshot must
+    // neither undo those edits nor supply executables to Play or profile saves.
+    pub fn restore_companions(&mut self, base: &Path) -> Result<()> {
+        self.companion_mods = read_existing(&base.join("launcher-config.json"))?
+            .and_then(|bytes| Self::parse_saved(&bytes).ok())
+            .map(|saved| saved.companion_mods)
+            .unwrap_or_default();
+        Ok(())
     }
 
     pub fn save(&self, base: &Path) -> Result<()> {

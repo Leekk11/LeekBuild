@@ -523,6 +523,76 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
     )
 }
 
+// Kernel probes do not invoke a user-mode VEH. Include the optional
+// completion count and OVERLAPPED even when the data length is zero.
+fn io_ready(buffer: usize, len: u32, count: *mut u32, overlapped: *mut c_void) -> bool {
+    use larp_gpu::wcdemand::lazy::prepare;
+    prepare(buffer, len as usize)
+        && (count.is_null() || prepare(count as usize, size_of::<u32>()))
+        && (overlapped.is_null() || prepare(overlapped as usize, size_of::<windows_sys::Win32::System::IO::OVERLAPPED>()))
+}
+
+pub extern "system" fn WriteFile(
+    file: *mut c_void, buffer: *const u8, len: u32, written: *mut u32, overlapped: *mut c_void,
+) -> i32 {
+    if !io_ready(buffer as usize, len, written, overlapped) {
+        return 0;
+    }
+    host!("kernel32.dll", "WriteFile": extern "system" fn(*mut c_void, *const u8, u32, *mut u32, *mut c_void) -> i32)(
+        file, buffer, len, written, overlapped,
+    )
+}
+
+pub extern "system" fn DeviceIoControl(
+    device: *mut c_void, code: u32, input: *const u8, input_len: u32,
+    output: *mut u8, output_len: u32, count: *mut u32, overlapped: *mut c_void,
+) -> i32 {
+    if !io_ready(output as usize, output_len, count, overlapped)
+        || !larp_gpu::wcdemand::lazy::prepare(input as usize, input_len as usize)
+    {
+        return 0;
+    }
+    host!("kernel32.dll", "DeviceIoControl": extern "system" fn(
+        *mut c_void, u32, *const u8, u32, *mut u8, u32, *mut u32, *mut c_void,
+    ) -> i32)(device, code, input, input_len, output, output_len, count, overlapped)
+}
+
+pub extern "system" fn VirtualAlloc(at: *const c_void, len: usize, kind: u32, protect: u32) -> *mut c_void {
+    if !larp_gpu::wcdemand::lazy::before_alloc(at as usize, len, kind) {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: forwarded title arguments, never our import wrapper.
+    unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(at, len, kind, protect) }
+}
+
+pub extern "system" fn VirtualProtect(at: *const c_void, len: usize, protect: u32, old: *mut u32) -> i32 {
+    use larp_gpu::wcdemand::lazy;
+    if !lazy::before_protect(at as usize, len) || (!old.is_null() && !lazy::prepare_write(old as usize, size_of::<u32>())) {
+        return 0;
+    }
+    // SAFETY: the title supplies a live range and writable old-protection word.
+    unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at, len, protect, old) }
+}
+
+pub extern "system" fn VirtualFree(at: *mut c_void, size: usize, kind: u32) -> i32 {
+    // SAFETY: the title owns the range and supplies the Win32 arguments.
+    unsafe { larp_gpu::wcdemand::lazy::virtual_free(at as usize, size, kind) }
+}
+
+pub(super) fn lazy_module() -> HleModule {
+    HleModule {
+        name: "lazy_memory",
+        dlls: &[
+            "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*",
+            "api-ms-win-core-file-*", "api-ms-win-core-io-*",
+        ],
+        exports: vec![
+            hle_export!(VirtualAlloc), hle_export!(VirtualProtect), hle_export!(VirtualFree),
+            hle_export!(WriteFile), hle_export!(DeviceIoControl),
+        ],
+    }
+}
+
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
 // buffers read-only to see the title's next write, and the kernel's writes
 // fail there instead of faulting into its handler; the title's
@@ -541,6 +611,9 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    if !io_ready(buffer as usize, len, read, overlapped) {
+        return 0;
+    }
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
@@ -580,6 +653,18 @@ pub extern "system" fn ReadFile(
     done
 }
 
+/// Prepare an in-process write such as fread or a DirectStorage decode.
+/// Reject holes first, then let the GPU layer open its own read-only
+/// guards before checking the title's remaining page protections.
+pub(super) fn begin_direct_write(at: usize, len: usize) -> bool {
+    use larp_gpu::wcdemand::lazy;
+    if at.checked_add(len).is_none() || !lazy::prepare(at, len) {
+        return false;
+    }
+    larp_gpu::kernel_write_begins(at, len);
+    lazy::prepare_write(at, len)
+}
+
 /// The host CRT reads large requests straight into the caller's buffer
 /// through the kernel, whose write fails on a guarded block instead of
 /// faulting into the guard. So the bytes are read beside, a chunk at a time
@@ -614,11 +699,14 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
             if n > 0 {
                 // Opened before the copy; the consumers are told once the bytes
                 // are in.
-                larp_gpu::kernel_write_begins(buffer as usize + done, n);
+                let Some(at) = (buffer as usize).checked_add(done) else { break };
+                if !begin_direct_write(at, n) {
+                    break;
+                }
                 // SAFETY: the caller's buffer holds `size * count` bytes, and
                 // `done + n` is at most that.
                 unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
-                larp_gpu::kernel_wrote(buffer as usize + done, n);
+                larp_gpu::kernel_wrote(at, n);
                 done += n;
             }
             if n < want {
@@ -830,6 +918,87 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_imports_back_kernel_io_and_protect_without_reviving_holes() {
+        use larp_gpu::wcdemand::lazy;
+        use std::io::{Seek, Write};
+        use std::os::windows::io::AsRawHandle;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
+        };
+        const BLOCK: usize = 65536;
+        let len = 6 * BLOCK;
+        let at = VirtualAlloc(null(), len, MEM_RESERVE, PAGE_READWRITE);
+        let base = at as usize;
+        // SAFETY: fresh private reservation, released through the lazy wrapper below.
+        assert!(unsafe { lazy::register(base, len) });
+        let path = std::env::temp_dir().join(format!("larp-lazy-io-{}.tmp", std::process::id()));
+        let mut file = std::fs::File::options().create_new(true).read(true).write(true).open(&path).unwrap();
+        file.write_all(b"test").unwrap();
+        file.rewind().unwrap();
+        let count = (base + 2 * BLOCK) as *mut u32;
+        let dst = (base + BLOCK - 2) as *mut u8;
+        assert_ne!(ReadFile(file.as_raw_handle(), dst, 4, count, null_mut()), 0);
+        // SAFETY: successful synchronous read initialized both ranges.
+        unsafe {
+            assert_eq!(*count, 4);
+            assert_eq!(std::slice::from_raw_parts(dst, 4), b"test");
+        }
+        assert_ne!(WriteFile(file.as_raw_handle(), (base + 3 * BLOCK) as *const u8, 4, count, null_mut()), 0);
+        let old = (base + 5 * BLOCK) as *mut u32;
+        let page = (base + 4 * BLOCK) as *mut c_void;
+        assert_ne!(VirtualProtect(page, 4096, PAGE_READONLY, old), 0);
+        assert_eq!(unsafe { *old }, PAGE_READWRITE);
+        assert_ne!(VirtualProtect(page, 4096, PAGE_READWRITE, old), 0);
+        assert_eq!(unsafe { *old }, PAGE_READONLY);
+        assert_ne!(VirtualFree(page, 4096, MEM_DECOMMIT), 0);
+        assert_eq!(VirtualProtect(page, 4096, PAGE_READONLY, old), 0);
+        assert_eq!(WriteFile(file.as_raw_handle(), page.cast(), 1, count, null_mut()), 0);
+        assert_eq!(VirtualAlloc(page, 4096, MEM_COMMIT, PAGE_READWRITE), page);
+        assert_ne!(VirtualFree(at, 0, MEM_RELEASE), 0);
+        drop(file);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(bytes, b"test\0\0\0\0");
+    }
+
+    #[test]
+    fn lazy_fread_commits_only_bytes_read_and_stops_at_a_hole() {
+        use std::io::Write;
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        const BLOCK: usize = 65536;
+        let path = std::env::temp_dir().join(format!("larp-lazy-crt-{}.tmp", std::process::id()));
+        let mut file = std::fs::File::options().create_new(true).write(true).open(&path).unwrap();
+        file.write_all(b"abcde").unwrap();
+        drop(file);
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mode: Vec<_> = "rb".encode_utf16().chain([0]).collect();
+        let open = host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File);
+        let close = host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32);
+        let ptr = VirtualAlloc(std::ptr::null(), 3 * BLOCK, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+        // SAFETY: the fixture owns the reservation until VirtualFree. The
+        // successful short read initializes five bytes across a block edge.
+        assert!(unsafe { larp_gpu::wcdemand::lazy::register(ptr as usize, 3 * BLOCK) });
+        let start = ptr.wrapping_add(BLOCK - 2);
+        let load = || {
+            let stream = open(name.as_ptr(), mode.as_ptr());
+            assert!(!stream.is_null());
+            let items = fread(start, 2, BLOCK, stream);
+            assert_eq!(close(stream), 0);
+            items
+        };
+        assert_eq!(load(), 2);
+        assert_eq!(unsafe { std::slice::from_raw_parts(start, 5) }, b"abcde");
+        let base = ptr as usize;
+        assert_eq!(larp_gpu::wcdemand::lazy::logical_size(base, base + 2 * BLOCK, BLOCK), Some(BLOCK));
+        assert_ne!(VirtualFree(ptr.wrapping_add(BLOCK).cast(), 4096, MEM_DECOMMIT), 0);
+        assert_eq!(load(), 0);
+        assert!(!larp_gpu::wcdemand::lazy::prepare(base + BLOCK, 1));
+        assert_ne!(VirtualFree(ptr.cast(), 0, MEM_RELEASE), 0);
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn check_path(root: &str, prefix: &[u16], tail: &str, expected: &str) {
         let root = root_wide(Path::new(root));

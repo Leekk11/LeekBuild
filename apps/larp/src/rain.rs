@@ -519,14 +519,19 @@ impl Types {
         })
     }
 
-    fn restore(&self, patch: Patch, cache: &mut MappedCache) {
+    // False means we could not yet identify the record. A different, readable
+    // kind is conclusive: the game owns that slot and we must forget it.
+    fn restore(&self, patch: Patch, cache: &mut MappedCache) -> bool {
         // A load can rebuild a table in place. Never replace a different kind,
         // a new game-owned preset or a pointer whose old allocation is gone.
-        if self.kind(patch.index, cache) != Some(patch.kind) {
-            return;
+        let Some(kind) = self.kind(patch.index, cache) else {
+            return false;
+        };
+        if kind != patch.kind {
+            return true;
         }
         let Some(slot) = self.slot(patch.index) else {
-            return;
+            return false;
         };
         let preset = slot.load(Ordering::Relaxed);
         if patch.original != patch.replacement
@@ -553,6 +558,7 @@ impl Types {
                 Ordering::Relaxed,
             );
         }
+        true
     }
 }
 
@@ -589,7 +595,12 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     fn update(&mut self, types: Option<Types>, blend: Option<Blend>, fx: &AtomicU32) {
+        self.update_with_retry(types, blend, fx, true);
+    }
+
+    fn update_with_retry(&mut self, types: Option<Types>, blend: Option<Blend>, fx: &AtomicU32, retry: bool) {
         let Some(types) = types else {
             // A transient invalid table or count drops our FX override but keeps
             // remembered preset patches so disabling later can still restore them
@@ -607,20 +618,23 @@ impl State {
         let mut kept_unresolved = [None; 2];
         let mut unresolved_n = 0usize;
         for &patch in self.patches.iter().flatten() {
-            if !wanted.contains(&Some(patch)) {
+            if wanted.contains(&Some(patch)) {
+                continue;
+            }
+            if patch.index >= types.count || (!types.restore(patch, &mut self.mapped_cache) && retry) {
                 if patch.index < types.count {
-                    types.restore(patch, &mut self.mapped_cache);
-                } else if unresolved_n < kept_unresolved.len() {
-                    kept_unresolved[unresolved_n] = Some(patch);
-                    unresolved_n += 1;
+                    // Revalidate mappings on recovery, even at the same table address.
+                    self.mapped_cache.clear();
                 }
+                kept_unresolved[unresolved_n] = Some(patch);
+                unresolved_n += 1;
             }
         }
         if unresolved_n != 0 {
-            // A transiently shrunk count hid an owned patch at the same table
+            // A shrunk count or unreadable kind hid an owned patch at the same table
             // address. Restore any remaining owned patches that are still in
             // bounds, release FX, and keep only the unresolved patches until
-            // the table count recovers so disabling/missions can still restore
+            // the record recovers so disabling/missions can still restore
             // every slot we touched.
             for &patch in self.patches.iter().flatten() {
                 if wanted.contains(&Some(patch)) && patch.index < types.count {
@@ -728,6 +742,7 @@ struct Site {
     base: usize,
     globals: WeatherGlobals,
     default_on: bool,
+    retry_restore: bool,
 }
 
 static SITE: OnceLock<Site> = OnceLock::new();
@@ -869,7 +884,7 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
         let mission = site.mission_or_cutscene_with(&mut state.mapped_cache);
         let blend = (enabled && !mission).then(|| site.active_blend());
         let fx = AtomicU32::from_ptr((base + RAIN_FX_OVERRIDE) as *mut u32);
-        state.update(types, blend, fx);
+        state.update_with_retry(types, blend, fx, site.retry_restore);
         // Inspect only contributing records, after restoring any live F10 patches.
         if check_disabled_rain
             && !mission
@@ -971,14 +986,18 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool
     }
     let default_on =
         larp_hle::settings::rain_fix_default(std::env::var("LARP_RAIN_FIX").ok().as_deref());
+    let retry_restore =
+        larp_hle::settings::rain_fix_default(std::env::var("LARP_OPT_RAIN_RESTORE").ok().as_deref());
     let _ = SITE.set(Site {
         base,
         globals: w.globals,
         default_on,
+        retry_restore,
     });
     larp_hle::settings::set_rain_hook_available();
     tracing::info!(
         enabled = larp_hle::settings::rain_fix().unwrap_or(default_on),
+        retry_restore,
         "rain fix: live toggle available"
     );
 }
@@ -1399,6 +1418,63 @@ mod tests {
     }
 
     #[test]
+    fn v7_weather_dry_retries_release_after_a_transiently_unreadable_kind() {
+        let world = World::new();
+        let types = world.init();
+        set_word(types, 17, TYPE_ATMOSPHERE, OWN_ATMOS);
+        let original = types.preset(17);
+        let mut state = State::default();
+        state.update(Some(types), Some(WET), &world.fx);
+        let kind = &world.records[(17 * TYPE_STRIDE + TYPE_KIND) / 8];
+        let saved = kind.swap(usize::MAX, Ordering::Relaxed);
+        state.update(Some(types), Some(DRY), &world.fx);
+        assert_eq!(world.intensity(), -1.0);
+        assert_eq!(types.preset(17), types.preset(8));
+        kind.store(saved, Ordering::Relaxed);
+        state.update(Some(types), Some(DRY), &world.fx);
+        assert_eq!(types.preset(17), original);
+        assert_eq!(atmosphere_of(types, 17), OWN_ATMOS);
+        assert_eq!(state.patches, [None; 2]);
+    }
+
+    #[test]
+    fn v7_weather_restore_never_reclaims_a_changed_kind_or_external_fx() {
+        for retry in [false, true] {
+            let world = World::new();
+            let types = world.init();
+            set_word(types, 17, TYPE_ATMOSPHERE, OWN_ATMOS);
+            let mut state = State::default();
+            state.update_with_retry(Some(types), Some(WET), &world.fx, retry);
+            let kind = &world.records[(17 * TYPE_STRIDE + TYPE_KIND) / 8];
+            let saved = kind.swap(usize::MAX, Ordering::Relaxed);
+            world.fx.store(0.25f32.to_bits(), Ordering::Relaxed);
+            state.update_with_retry(Some(types), None, &world.fx, retry);
+            assert_eq!(state.patches[0].is_some(), retry);
+            kind.store(saved, Ordering::Relaxed);
+            world.kind.store(0x614A_1F91, Ordering::Relaxed);
+            state.update_with_retry(Some(types), None, &world.fx, retry);
+            assert_eq!(state.patches, [None; 2]);
+            assert_eq!(world.intensity(), 0.25);
+            assert_eq!(types.preset(17), types.preset(8));
+            assert_eq!(atmosphere_of(types, 17), 0);
+        }
+    }
+
+    #[test]
+    fn v7_weather_rain_fades_to_dry_without_holding_a_zero_weight_preset() {
+        let world = World::new();
+        let types = world.init();
+        let mut state = State::default();
+        let original = types.preset(17);
+        for (interp, expected) in [(0.0, 0.75), (0.5, 0.375), (1.0, -1.0)] {
+            state.update(Some(types), Some(Blend { next: 0, interp, ..WET }), &world.fx);
+            assert_eq!(world.intensity(), expected);
+        }
+        assert_eq!(types.preset(17), original);
+        assert!(state.fx.is_none());
+    }
+
+    #[test]
     fn transient_unavailable_table_preserves_patches_until_restore() {
         let world = World::new();
         let types = world.init();
@@ -1515,6 +1591,7 @@ mod tests {
             base: 0,
             globals,
             default_on: false,
+            retry_restore: true,
         };
         // Trainer/player forced weather + freeze in free roam must NOT disable Rain Fix.
         assert!(!site.mission_or_cutscene());
@@ -1625,6 +1702,7 @@ mod tests {
                 ..supported(IMAGE).unwrap().globals
             },
             default_on: true,
+            retry_restore: true,
         };
         // SAFETY: aligned, disjoint fields in image.
         let field = |rva| unsafe { AtomicU32::from_ptr((site.base + rva) as *mut u32) };

@@ -1556,11 +1556,11 @@ impl Lane {
     }
 }
 
-/// Memory sources are borrowed. Ordinary plain reads use the worker's
+/// Disjoint memory sources are borrowed. Ordinary plain reads use the worker's
 /// bounded scratch allowance. Larger bounce buffers still need admission
 /// control because Scratch's retention cap does not bound allocations.
 fn staging_bytes(request: &Request) -> u64 {
-    if request.options & MEMORY_SOURCE != 0
+    if (request.options & MEMORY_SOURCE != 0 && !request.memory_overlaps_destination())
         || (request.options & (ZLIB | BCPACK) == 0
             && request.source_size as usize <= scratch::RETAIN_CAP)
     {
@@ -1669,6 +1669,15 @@ struct Request {
 }
 
 impl Request {
+    /// An overlapping source needs a snapshot before borrowing the output
+    /// mutably, including the tail a mip hold will zero after the decode.
+    fn memory_overlaps_destination(&self) -> bool {
+        let (src, dst) = (self.source as usize, self.destination as usize);
+        src != 0 && dst != 0 && self.source_size != 0 && self.destination_size != 0
+            && src < dst.saturating_add(self.destination_size as usize)
+            && dst < src.saturating_add(self.source_size as usize)
+    }
+
     /// The range of title memory the read writes, if it names it by address
     /// (not with `PAGE_DESTINATION`).
     fn address_destination(&self) -> Option<(usize, usize)> {
@@ -2033,6 +2042,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
+    if options & MEMORY_SOURCE != 0 && !larp_gpu::wcdemand::lazy::prepare_read(request.source as usize, request.source_size as usize) {
+        return Err(fail(E_OUTOFMEMORY, "committing source"));
+    }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
     if options & (ZLIB | BCPACK) == 0 {
@@ -2066,18 +2078,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bytes = if options & MEMORY_SOURCE == 0 {
-            Some(read_file_bytes(request)?)
-        } else {
-            None
-        };
+        let bytes = read_source(request)?;
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes {
-                    out.copy_from_slice(data);
-                    return Ok(size);
+                if options & MEMORY_SOURCE == 0 {
+                    out.copy_from_slice(&bytes);
+                } else {
+                    stats::timed(Phase::Read, || out.copy_from_slice(&bytes));
                 }
-                read_into(request, out).map(|()| size)
+                Ok(size)
             })
         })
         .map(|()| Served::Plain)
@@ -2388,31 +2397,31 @@ fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
     Ok(bytes)
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
+/// Borrow disjoint memory, snapshot overlapping memory, or read the file.
 fn read_source(request: &Request) -> Result<SourceBytes<'_>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        if request.memory_overlaps_destination() {
+            let mut copy = Scratch::read(size).map_err(|_| E_OUTOFMEMORY)?;
+            copy.copy_from_slice(bytes);
+            return Ok(SourceBytes::Buffered(copy));
+        }
         return Ok(SourceBytes::Memory(bytes));
     }
     Ok(SourceBytes::Buffered(read_file_bytes(request)?))
 }
 
-/// Fills `out` (the source size) from the request's file or memory.
+/// Fills `out` (the source size) from the request's file.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
-        return Ok(());
-    }
+    debug_assert_eq!(request.options & MEMORY_SOURCE, 0);
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let result = read_exact_at(entry.reader(), out, request.offset);
@@ -2546,7 +2555,9 @@ fn into_destination(
     // Opens the guarded blocks. `fill` writes from user mode (a file read is
     // read beside first, see `execute`), so a block guarded again meanwhile
     // faults into the guard instead of failing the write.
-    larp_gpu::kernel_write_begins(request.destination as usize, len);
+    if !super::files::begin_direct_write(request.destination as usize, len) {
+        return Err(E_OUTOFMEMORY);
+    }
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -2902,6 +2913,66 @@ mod queue_tests {
         lanes.finish(&urgent, Ok(()));
         lanes.finish(&p1, Ok(()));
         lanes.finish(&p2, Ok(()));
+    }
+
+    #[test]
+    fn lazy_memory_copy_checks_both_buffers_before_notifying_the_gpu() {
+        use crate::modules::files::{VirtualAlloc, VirtualFree, VirtualProtect};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        };
+        const BLOCK: usize = 65536;
+        let ptr = VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_READWRITE);
+        // SAFETY: private source and disjoint destination. These synchronous
+        // requests finish before their memory is protected or released.
+        unsafe {
+            assert!(larp_gpu::wcdemand::lazy::register(ptr as usize, 4 * BLOCK));
+            let src = ptr.byte_add(BLOCK - 2);
+            let dst = ptr.byte_add(3 * BLOCK - 2);
+            let request = Request { source: src, destination: dst, ..test_req(4, MEMORY_SOURCE) };
+            let copy = || execute(&request, Some(&Destination::Title));
+            assert!(matches!(copy(), Ok(Served::Plain)));
+            assert_eq!(dst.cast::<u32>().read_unaligned(), 0);
+            src.cast::<u32>().write_unaligned(0x11223344);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(src, 4, PAGE_READONLY, &mut old), 0);
+            assert!(matches!(copy(), Ok(Served::Plain)));
+            assert_eq!(dst.cast::<u32>().read_unaligned(), 0x11223344);
+            assert_eq!(inflate_cache::tests::NOTIFIED.take(), Some((dst as usize, 4)));
+            assert_ne!(VirtualProtect(dst, 4, PAGE_READONLY, &mut old), 0);
+            assert!(copy().is_err());
+            assert_ne!(VirtualProtect(dst, 4, PAGE_READWRITE, &mut old), 0);
+            assert_ne!(VirtualProtect(src, 4, PAGE_NOACCESS, &mut old), 0);
+            assert!(copy().is_err());
+            assert_ne!(VirtualProtect(src, 4, PAGE_READWRITE, &mut old), 0);
+            for page in [ptr.byte_add(BLOCK), ptr.byte_add(3 * BLOCK)] {
+                assert_ne!(VirtualFree(page, 4096, MEM_DECOMMIT), 0);
+                assert!(copy().is_err());
+                assert_eq!(VirtualAlloc(page, 4096, MEM_COMMIT, PAGE_READWRITE), page);
+            }
+            assert_eq!(inflate_cache::tests::NOTIFIED.take(), None);
+            assert_ne!(VirtualFree(ptr, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn memory_sources_snapshot_only_overlapping_destinations() {
+        for (from, to) in [(0, 4), (4, 0), (2, 2), (0, 8)] {
+            let mut bytes = *b"abcdefghijklmnop";
+            let mut expected = bytes;
+            expected.copy_within(from..from + 8, to);
+            let base = bytes.as_mut_ptr();
+            let request = Request {
+                source: base.wrapping_add(from).cast(), destination: base.wrapping_add(to).cast(),
+                ..test_req(8, MEMORY_SOURCE)
+            };
+            assert_eq!(matches!(read_source(&request), Ok(SourceBytes::Buffered(_))), to != 8);
+            assert!(matches!(execute(&request, Some(&Destination::Title)), Ok(Served::Plain)));
+            assert_eq!(bytes, expected);
+            inflate_cache::tests::NOTIFIED.take();
+            let large = Request { source_size: 9 << 20, destination_size: 9 << 20, ..request };
+            assert_eq!(staging_bytes(&large), 9 << 20);
+        }
     }
 
     fn test_req(source_size: u32, options: u64) -> Request {

@@ -25,7 +25,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 pub(crate) mod cardwait;
-mod hitch_detail;
+pub(crate) mod hitch_detail;
 pub(crate) mod mip_early;
 mod sweepfree;
 mod vblanks;
@@ -6908,21 +6908,64 @@ struct SnapshotPlan {
     rest: Vec<u32>,
 }
 
+impl FedSnapshot {
+    #[inline]
+    fn scatter_key(&self) -> Option<u64> {
+        let whole = (self.src_offset | u64::from(self.dst_offset | self.copy_len | self.pad_len)) & 3 == 0;
+        let end = self.src_offset.saturating_add(u64::from(self.copy_len));
+        if !whole || end > u64::from(u32::MAX) {
+            return None;
+        }
+        let source = if self.copy_len == 0 { u32::MAX } else { self.src_idx };
+        Some(u64::from(source) << 32 | u64::from(self.slab_idx))
+    }
+
+    #[inline]
+    fn scatter_entry(&self) -> [u32; 4] {
+        [self.src_offset as u32, self.dst_offset, self.copy_len / 4, (self.copy_len + self.pad_len) / 4]
+    }
+}
+
 impl SnapshotPlan {
-    /// `None` if there is nothing for the pass or no room for its entries.
     fn new(of: &FedSnapshots, room: impl FnOnce(u64) -> Option<(u64, *mut u8)>) -> Option<Self> {
-        let mut rest = Vec::new();
-        let mut entries: Vec<(u64, [u32; 4])> = Vec::with_capacity(of.copies.len());
-        for (i, c) in of.copies.iter().enumerate() {
-            let whole = (c.src_offset | u64::from(c.dst_offset | c.copy_len | c.pad_len)) & 3 == 0;
-            let end = c.src_offset.saturating_add(u64::from(c.copy_len));
-            if !whole || end > u64::from(u32::MAX) {
-                rest.push(i as u32);
-                continue;
+        static ON: OnceLock<bool> = OnceLock::new();
+        let direct = *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_SNAPSHOT_PACK"));
+        Self::pack(&of.copies, direct, room)
+    }
+
+    fn pack(copies: &[FedSnapshot], direct: bool, room: impl FnOnce(u64) -> Option<(u64, *mut u8)>) -> Option<Self> {
+        // The usual fed stream has one source and monotonically allocated
+        // destination slabs. Validate the complete stream before reserving
+        // upload space. Keep the sorted fallback for mixed/byte copies.
+        if direct && !copies.is_empty() {
+            let mut groups = smallvec::SmallVec::<[(u32, u32, u32, u32); 4]>::new();
+            let ordered = copies.iter().enumerate().all(|(i, c)| {
+                let Some(key) = c.scatter_key() else { return false };
+                let (source, slab, i) = ((key >> 32) as u32, key as u32, i as u32);
+                match groups.last_mut() {
+                    Some(g) if (g.0, g.1) > (source, slab) => return false,
+                    Some(g) if (g.0, g.1) == (source, slab) => g.3 = i + 1,
+                    _ => groups.push((source, slab, i, i + 1)),
+                }
+                true
+            });
+            if ordered {
+                let (entries, data) = room(copies.len() as u64 * 16)?;
+                for (i, c) in copies.iter().enumerate() {
+                    // SAFETY: one 16-byte entry per copy, in the exclusive mapped range.
+                    unsafe { data.cast::<[u32; 4]>().add(i).write(c.scatter_entry()) };
+                }
+                return Some(Self { entries, groups, rest: Vec::new() });
             }
-            let source = if c.copy_len == 0 { u32::MAX } else { c.src_idx };
-            let entry = [c.src_offset as u32, c.dst_offset, c.copy_len / 4, (c.copy_len + c.pad_len) / 4];
-            entries.push((u64::from(source) << 32 | u64::from(c.slab_idx), entry));
+        }
+        let mut rest = Vec::new();
+        let mut entries: Vec<(u64, [u32; 4])> = Vec::with_capacity(copies.len());
+        for (i, c) in copies.iter().enumerate() {
+            if let Some(key) = c.scatter_key() {
+                entries.push((key, c.scatter_entry()));
+            } else {
+                rest.push(i as u32);
+            }
         }
         if entries.is_empty() {
             return None;
@@ -9753,6 +9796,39 @@ pub(crate) fn capture_completed(queue: usize) -> u64 {
 
 type AfterSignal = Box<dyn FnOnce(QueueFence) + Send>;
 
+// Each successful miss is backed by the authoritative set, which also
+// keeps the Shadow alive. A reset changes the list id, and a title copy or
+// arbitrary title write advances the refresh epoch. Never follow a cached
+// pointer. A collision or a worker change only costs another set lookup.
+type RefreshKey = (usize, usize, usize);
+
+#[inline]
+fn refresh_l1() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_REFRESH_L1"))
+}
+
+#[inline]
+fn remember_refresh(on: bool, scope: impl FnOnce() -> (u64, u64), key: RefreshKey, ask: impl FnOnce()) {
+    if !on {
+        return ask();
+    }
+    type Entry = ((u64, u64), RefreshKey);
+    thread_local! {
+        static LAST: [std::cell::Cell<Entry>; 32] = const {
+            [const { std::cell::Cell::new(((0, 0), (0, 0, 0))) }; 32]
+        };
+    }
+    let entry = (scope(), key);
+    let index = ((key.0 >> 6) ^ (key.1 >> 8) ^ (key.2 >> 4) ^ (key.2 >> 63)) & 31;
+    LAST.with(|slots| {
+        if slots[index].get() != entry {
+            ask();
+            slots[index].set(entry);
+        }
+    });
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -11742,6 +11818,67 @@ impl CardStep {
     }
 }
 
+// A submission may have thousands of reads. For repeated checks of a
+// copy's destination, rule out unrelated 64 KiB blocks in groups of 64
+// steps. Cross-block ranges always pass. Hash collisions cost a recheck,
+// never a missed dependency. No memory is shared between submissions.
+struct CardStepIndex<'a> {
+    items: &'a [CardStep],
+    enabled: bool,
+    queries: usize,
+    masks: Vec<[u64; 65]>,
+}
+
+impl<'a> CardStepIndex<'a> {
+    fn new(items: &'a [CardStep], enabled: bool) -> Self {
+        Self { items, enabled, queries: 0, masks: Vec::new() }
+    }
+
+    fn bucket(from: usize, to: usize) -> usize {
+        let page = from >> 16;
+        if from >= to || page != (to - 1) >> 16 {
+            return 64;
+        }
+        (page ^ (page >> 6) ^ (page >> 12)) & 63
+    }
+
+    fn candidates(&mut self, from: usize, to: usize) -> impl Iterator<Item = (usize, &'a CardStep)> + '_ {
+        let items = self.items;
+        let bucket = Self::bucket(from, to);
+        let indexed = self.enabled && items.len() >= 256 && bucket != 64 && {
+            self.queries += 1;
+            self.queries >= 4
+        };
+        if indexed && self.masks.is_empty() {
+            self.masks.resize(items.len().div_ceil(64), [0; 65]);
+            for (i, step) in items.iter().enumerate() {
+                let group = &mut self.masks[i / 64];
+                let bit = 1u64 << (i % 64);
+                group[Self::bucket(step.from, step.to)] |= bit;
+                if step.kind == CardKind::Copy {
+                    // A later copy can read this destination even if its
+                    // own destination is in an entirely different block.
+                    let end = step.src.saturating_add(step.to.saturating_sub(step.from));
+                    group[Self::bucket(step.src, end)] |= bit;
+                }
+            }
+        }
+        let full = if indexed { &[] } else { items };
+        let groups = if indexed { self.masks.as_slice() } else { &[] };
+        full.iter().enumerate().chain(groups.iter().enumerate().flat_map(move |(i, group)| {
+            let mut hits = group[bucket] | group[64];
+            std::iter::from_fn(move || {
+                if hits == 0 {
+                    return None;
+                }
+                let m = i * 64 + hits.trailing_zeros() as usize;
+                hits &= hits - 1;
+                Some((m, &items[m]))
+            })
+        }))
+    }
+}
+
 /// The write-watch asking covers plain refreshes and planned sources.
 /// The stale check covers plain and exact refreshes only, in first-seen
 /// order because all copies share a finite merge budget.
@@ -11876,6 +12013,9 @@ fn plan_card_order(
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
     let SubmitCopies { items, written, by_copy, gpu_writes, .. } = copies;
+    static INDEX: OnceLock<bool> = OnceLock::new();
+    let indexed = *INDEX.get_or_init(|| crate::draw::opt_flag("LARP_OPT_CARD_INDEX"));
+    let mut checks = CardStepIndex::new(items, indexed);
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let any_written = |from: usize, to: usize| touches(written, from, to);
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
@@ -11960,7 +12100,7 @@ fn plan_card_order(
                     // after it that reads them, and anything that writes
                     // them, keeps the settle.
                     let mut extra: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-                    for (m, u) in items.iter().enumerate() {
+                    for (m, u) in checks.candidates(dst, dst + len) {
                         if m == n {
                             continue;
                         }
@@ -20399,13 +20539,13 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
-        let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len, ask));
-        }
+        remember_refresh(refresh_l1(), || self.refresh_key(), key, || {
+            let mut deferred = self.deferred();
+            if deferred.refreshed.insert(key) {
+                deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+            }
+        });
     }
 
     /// Runs `f` with a [`DeferredRefreshBatch`] holding `self`'s deferred lock once.
@@ -20426,12 +20566,14 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
-        let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
-        if deferred.refreshed.insert(key) {
-            deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
-        }
+        remember_refresh(refresh_l1(), || self.refresh_key(), key, || {
+            let mut deferred = self.deferred();
+            if deferred.refreshed.insert(key) {
+                deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
+            }
+        });
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -21453,7 +21595,7 @@ impl Batch {
     /// (`Step::Exact`).
     fn add_exact(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
         let r = self.entry(shadow);
-        r.exact.push((address, address + len));
+        crate::shadow::push_exact(&mut r.exact, (address, address + len), crate::shadow::exact_batch());
         #[cfg(feature = "diagnostics")]
         if crate::askwhy::on() {
             r.exact_members.push((address, len, ask));
@@ -21486,7 +21628,7 @@ impl Batch {
             }
             us
         };
-        let Gathered { shadow, from, to, .. } = &gathered;
+        let Gathered { ref shadow, ref from, ref to, .. } = gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
             // Why it asks (`crate::askwhy`).
@@ -21507,17 +21649,21 @@ impl Batch {
             crate::copystat::range(*from, to - from, _us, 0);
         }
         if !gathered.exact.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            let bounds = (!gathered.exact_members.is_empty()).then(|| {
+                let low = gathered.exact.iter().map(|r| r.0).min().unwrap_or(0);
+                let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
+                (low, high)
+            });
             let started = timer();
-            let (ranges, copied, busy) = shadow.take_exact(&gathered.exact);
+            let (ranges, copied, busy) = shadow.take_exact(gathered.exact);
             let _us = record(started, copied);
             #[cfg(feature = "diagnostics")]
             crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, _us);
             #[cfg(not(feature = "diagnostics"))]
             let _ = (ranges, busy);
             #[cfg(feature = "diagnostics")]
-            if !gathered.exact_members.is_empty() {
-                let low = gathered.exact.iter().map(|r| r.0).min().unwrap_or(0);
-                let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
+            if let Some((low, high)) = bounds {
                 crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
             }
         }
@@ -21997,6 +22143,9 @@ fn ranges_overlap(src: usize, dst: usize, len: usize) -> bool {
 }
 
 fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if !crate::wcdemand::lazy::prepare(src as usize, len) || !crate::wcdemand::lazy::prepare(dst as usize, len) {
+        return false;
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;
@@ -22141,6 +22290,30 @@ fn read_to_disjoint(src: *const u8, dst: *mut u8, len: usize, in_place: bool) ->
 #[cfg(test)]
 mod overlapping_copy_tests {
     use super::*;
+
+    #[test]
+    fn lazy_copyback_keeps_mapped_pages_on_both_sides_of_a_hole() {
+        use crate::wcdemand::lazy;
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const PAGE: usize = 4096;
+        const LEN: usize = 2 * 65536;
+        let data = vec![0xAB; LEN];
+        // SAFETY: isolated reservation, released only after both copies. The
+        // hole is only read through the sparse copy's kernel-checked path.
+        unsafe {
+            let dst = VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(lazy::register(dst as usize, LEN));
+            assert_ne!(lazy::virtual_free(dst as usize + PAGE, PAGE, MEM_DECOMMIT), 0);
+            assert!(!write_mapped(dst, data.as_ptr(), LEN));
+            assert!(!lazy::prepare(dst as usize + PAGE, 1));
+            let mut out = vec![0xff; LEN];
+            read_sparse(dst, out.as_mut_ptr(), LEN);
+            assert_ne!(lazy::virtual_free(dst as usize, 0, MEM_RELEASE), 0);
+            assert_eq!(&out[..PAGE], &data[..PAGE]);
+            assert!(out[PAGE..2 * PAGE].iter().all(|&b| b == 0));
+            assert_eq!(&out[2 * PAGE..], &data[2 * PAGE..]);
+        }
+    }
 
     #[test]
     fn ranges_overlap_boundaries() {
@@ -22436,6 +22609,9 @@ pub(crate) fn write_mapped_open(dst: *mut u8, src: *const u8, len: usize) -> boo
 /// wrote), leaving pages that are not mapped alone. Whether every byte was
 /// written: if not, a 4 KiB piece or more was not (others may have been).
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if (dst as usize).checked_add(len).is_none() {
+        return false;
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
@@ -22446,6 +22622,11 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // title page.
     let wine = on_wine();
     let write = |at: usize, n: usize| {
+        // Prepare at each retry's granularity. A decommitted page must not
+        // suppress writes to the mapped bytes on either side of the hole.
+        if !crate::wcdemand::lazy::prepare(at, n) {
+            return false;
+        }
         let from = src.wrapping_add(at - dst as usize);
         let mut done = 0;
         if wine {
@@ -23166,6 +23347,12 @@ impl Meter {
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 let (recovers, wait_us) = FRAME_BATCH_STATS.get().map_or((0, 0), |take| take());
                 let [card_room_mb, moved_off_card_mb] = crate::cardpages::now_mb();
+                // In detail mode drain the wait and its breakdown together.
+                // A concurrent batch can otherwise straddle the two samples.
+                let thin_wait_ms = detail.as_ref().map_or_else(
+                    || h_us[HITCH_THIN_WAIT] as f64 / 1e3,
+                    |sample| sample.thin.wait.as_secs_f64() * 1e3,
+                );
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
                 tracing::warn!(
@@ -23175,7 +23362,7 @@ impl Meter {
                     prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
-                    thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
+                    thin_wait_ms = format_args!("{thin_wait_ms:.1}"),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     pace_wait_ms = (h_us[HITCH_ADAPTIVE_WAIT] != 0).then_some(h_us[HITCH_ADAPTIVE_WAIT] as f64 / 1e3),
@@ -23199,8 +23386,15 @@ impl Meter {
                 if let Some(sample) = detail {
                     let [lock, setup, refresh, send, queue] = sample.phases;
                     let [plan, views, watch, lists, snapshots, textures, heap, card, close] = sample.work_ms;
+                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
                     tracing::warn!(
                         dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
+                        title_rec_ms = format_args!("{:.2}", ms(sample.thin.title_rec)),
+                        thin_exec_ms = format_args!("{:.2}", ms(sample.thin.exec)),
+                        thin_inline_ms = format_args!("{:.2}", ms(sample.thin.inline)),
+                        thin_max_list_ms = format_args!("{:.2}", ms(sample.thin.max_list)),
+                        thin_exec_wall_ms = format_args!("{:.2}", ms(sample.thin.wall)),
+                        thin_other_ms = format_args!("{:.2}", ms(sample.thin.other)),
                         submit_lock_ms = format_args!("{lock:.2}"),
                         prep_setup_ms = format_args!("{setup:.2}"),
                         prep_refresh_ms = format_args!("{refresh:.2}"),
@@ -26694,6 +26888,113 @@ mod group_plan_tests {
     use super::*;
 
     #[test]
+    fn v6_card_index_preserves_order_aliases_and_later_copy_sources() {
+        const BLOCK: usize = 65536;
+        let mut items = Vec::new();
+        for i in 0..4100usize {
+            let from = (i + 1) * BLOCK + i % 32;
+            let len = match i % 103 {
+                0 => 0,
+                1 => 2 * BLOCK,
+                2 => BLOCK - i % 32,
+                _ => 512,
+            };
+            let kind = [CardKind::Read, CardKind::Copy, CardKind::Refresh, CardKind::GpuWrite, CardKind::Fill][i % 5];
+            let src = if i % 7 == 0 { from } else { (i % 40 + 1) * BLOCK + 8 };
+            items.push(CardStep { kind, from, to: from + len, src, at: i, list: i / 10, step_idx: i % 10, shadow_ptr: i % 23 });
+        }
+        let mut fast = CardStepIndex::new(&items, true);
+        let mut slow = CardStepIndex::new(&items, false);
+        let mut visits = [0usize; 2];
+        for i in 0..256 {
+            let n = i % 40;
+            let from = (n + 1) * BLOCK + 24;
+            let to = from + if i < 40 { 256 } else { [0, 1, 512, BLOCK, 4 * BLOCK][i % 5] };
+            let mut hits = |checks: &mut CardStepIndex<'_>, on: bool| {
+                checks.candidates(from, to).filter_map(|(m, u)| {
+                    if i < 40 {
+                        visits[usize::from(on)] += 1;
+                    }
+                    let reads = m > n && u.kind == CardKind::Copy && u.src < to && from < u.src + (u.to - u.from);
+                    (m != n && (reads || u.from < to && from < u.to)).then_some(m)
+                }).collect::<Vec<_>>()
+            };
+            assert_eq!(hits(&mut fast, true), hits(&mut slow, false), "query {i}");
+        }
+        assert!(slow.masks.is_empty());
+        assert_eq!(visits[0], 4100 * 40);
+        assert!(visits[1] < visits[0] / 4, "{visits:?}");
+        let mut tiny = CardStepIndex::new(&items[..255], true);
+        for _ in 0..8 {
+            assert_eq!(tiny.candidates(0, BLOCK).count(), 255);
+        }
+        assert!(tiny.masks.is_empty());
+    }
+
+    #[test]
+    fn v6_snapshot_pack_matches_sorted_entries_groups_and_fallbacks() {
+        let run = |copies: &[FedSnapshot], direct| {
+            let mut storage = Vec::<[u32; 4]>::new();
+            let plan = SnapshotPlan::pack(copies, direct, |bytes| {
+                storage.resize(bytes as usize / 16, [u32::MAX; 4]);
+                Some((1234, storage.as_mut_ptr().cast()))
+            });
+            (storage, plan.map(|p| (p.entries, p.groups, p.rest)))
+        };
+        let mut copies: Vec<_> = (0..508_u32).map(|i| FedSnapshot {
+            src_offset: u64::from(i) * 512, slab_idx: i / 90, dst_offset: (i % 90) * 256,
+            src_idx: i / 180, copy_len: 100, pad_len: 156,
+        }).collect();
+        for case in 0..6 {
+            match case {
+                0 => {}
+                1 => copies[507].copy_len = 0,
+                2 => copies.swap(5, 400),
+                3 => copies[23].src_offset = u64::from(u32::MAX) - 3,
+                4 => copies.iter_mut().for_each(|c| c.src_offset |= 1),
+                _ => copies.clear(),
+            }
+            assert_eq!(run(&copies, false), run(&copies, true), "case {case}");
+            for direct in [false, true] {
+                let mut calls = 0;
+                assert!(SnapshotPlan::pack(&copies, direct, |_| { calls += 1; None }).is_none());
+                assert_eq!(calls, usize::from(case < 4));
+            }
+        }
+    }
+
+    #[test]
+    fn v6_refresh_l1_preserves_exact_order_across_epochs_and_collisions() {
+        let id = fresh_id();
+        let next = fresh_id();
+        let replay = |on| {
+            let mut asks = Vec::new();
+            let mut locks = 0;
+            for scope in [(id, 0), (id, 1), (next, 0)] {
+                let mut queued = FastSet::default();
+                for address in [0x1000, 0x3000, 0x1000] {
+                    for key in [(128, address, 64), (128, address, 64 | 1 << 63), (128, address, 80), (256, address, 64)] {
+                        for _ in 0..16 {
+                            remember_refresh(on, || scope, key, || {
+                                locks += 1;
+                                if queued.insert(key) {
+                                    asks.push((scope, key));
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            (asks, locks)
+        };
+        let (control, baseline) = replay(false);
+        let (cached, taken) = replay(true);
+        assert_eq!(control.len(), 24);
+        assert_eq!(control, cached);
+        assert_eq!((baseline, taken), (576, 36));
+    }
+
+    #[test]
     fn barrier_folding_requires_shared_work_in_the_same_fence_group() {
         let commands = || Some((GPU_COMMANDS, Repeat::default(), false));
         let barriers = || Some((GPU_BARRIERS, Repeat::default(), false));
@@ -28158,6 +28459,7 @@ mod fed_prelude_tests {
         let shadow = crate::shadow::Shadow::fed_for_test(0x10000, 512);
         check_lifetime(host, &shadow);
         check_epochs(host, &shadow);
+        check_deferred_refresh_epochs(host, &shadow);
         check_barrier_scaling(host, &shadow);
         check_queue_order(host, &shadow);
         check_unsent(host, &shadow);
@@ -28165,7 +28467,9 @@ mod fed_prelude_tests {
             for wipe in [false, true] {
                 check_replay(host, &shadow, compute, wipe);
             }
-            check_scatter(host, &shadow, compute);
+            for ordered in [false, true] {
+                check_scatter(host, &shadow, compute, ordered);
+            }
         }
 
         // Last because this installs the process-wide fed heap.
@@ -28177,14 +28481,21 @@ mod fed_prelude_tests {
 
     /// The compute pass lands the bytes the copy commands would: whole and
     /// ragged spans, zeros behind them, zeros alone.
-    fn check_scatter(host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool) {
+    fn check_scatter(host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool, ordered: bool) {
         assert!(snapshot_scatter_on());
         const N: usize = 12;
         const BYTES: u64 = 256 * N as u64 + 512;
-        let spans: [(u64, u64, u64); N] = [
+        let mut spans: [(u64, u64, u64); N] = [
             (0, 256, 256), (16, 96, 256), (4, 4, 256), (100, 252, 256), (0, 0, 256), (3, 13, 256),
             (256, 256, 256), (32, 480, 512), (508, 4, 256), (64, 128, 256), (65, 17, 256), (12, 300, 512),
         ];
+        if ordered {
+            // One source, all dword aligned. Exercise direct upload packing
+            // as well as the sorted fallback with two ragged copies above.
+            spans[4] = (40, 12, 256);
+            spans[5] = (72, 16, 256);
+            spans[10] = (68, 20, 256);
+        }
         let (upload, data) = host.upload_buffer(Pool::Bind, BYTES).unwrap();
         let readback = host.read_back_buffer(Pool::Diagnostics, BYTES).unwrap();
         let list = host.new_list_for(compute).unwrap();
@@ -28226,8 +28537,8 @@ mod fed_prelude_tests {
             readback.Unmap(0, None);
         }
         let after = SNAPSHOT_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
-        // Two ragged spans stay copy commands.
-        assert_eq!([after[0] - before[0], after[1] - before[1], after[2] - before[2]], [N as u64, N as u64 - 2, 1]);
+        let ragged = if ordered { 0 } else { 2 };
+        assert_eq!([after[0] - before[0], after[1] - before[1], after[2] - before[2]], [N as u64, N as u64 - ragged, 1]);
         list.release();
     }
 
@@ -28294,6 +28605,39 @@ mod fed_prelude_tests {
         let copies = [slot(0, 512, 13, 243), slot(0, 768, 256, 0), slot(1, 0, 0, 512), slot(1, 512, 300, 212)];
         assert_eq!(snapshot_spans(&copies).as_slice(), [(0, 512, 1024), (1, 0, 1024)]);
         assert!(snapshot_spans(&[]).is_empty());
+    }
+
+    fn check_deferred_refresh_epochs(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
+        for split in [false, true] {
+            let mut list = host.new_list().unwrap();
+            list.record = Recording::new(split);
+            let mut scratch = [0u8; 4];
+            let request = || {
+                for _ in 0..8 {
+                    list.defer_refresh(shadow, 0x10000, 64, Ask::sized(Who::Fill, 64));
+                    list.defer_exact(shadow, 0x10000, 64, Ask::sized(Who::Fill, 64));
+                }
+            };
+            request();
+            assert_eq!(list.deferred().copies.len(), 2);
+            list.defer_copy(scratch.as_mut_ptr(), b"abcd".as_ptr(), 4, StepFrom::CopyRegion);
+            request();
+            list.defer(|| {});
+            request();
+            assert!(matches!(list.deferred().copies.as_slice(), [
+                Step::Refresh(..), Step::Exact(..), Step::Copy(..), Step::Refresh(..),
+                Step::Exact(..), Step::Run(..), Step::Refresh(..), Step::Exact(..),
+            ]));
+            let old = list.id();
+            list.close();
+            list.release();
+            list.open();
+            assert_ne!(list.id(), old);
+            request();
+            assert!(matches!(list.deferred().copies.as_slice(), [Step::Refresh(..), Step::Exact(..)]));
+            list.close();
+            list.release();
+        }
     }
 
     fn check_epochs(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {

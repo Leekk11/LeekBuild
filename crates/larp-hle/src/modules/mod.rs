@@ -40,7 +40,7 @@ pub mod xuser;
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
-    vec![
+    let mut modules = vec![
         kernel::module(),
         xgameruntime::module(),
         gameinput::module(),
@@ -58,5 +58,9 @@ pub(crate) fn all() -> Vec<HleModule> {
         waits::module(),
         xmem::module(),
         xsystem::module(),
-    ]
+    ];
+    if larp_gpu::wcdemand::lazy::enabled() {
+        modules.push(files::lazy_module());
+    }
+    modules
 }

@@ -1,7 +1,8 @@
-//! Optional LARP_THIN_TRACE_MS diagnostics. Only the last recording to finish
-//! is summarized. Its lifetime can begin well before the submission.
+//! LARP_THIN_TRACE_MS summarizes only the last recording to finish.
+//! LARP_LOG_HITCH_DETAIL measures every recording inside each thin wait.
 
 use super::{Recording, held};
+use crate::host::hitch_detail::Thin;
 use smallvec::SmallVec;
 use std::fmt;
 use std::sync::Arc;
@@ -38,7 +39,7 @@ pub(super) struct Start {
 
 impl Start {
     pub(super) fn now() -> Self {
-        let cycles = thread_cycles();
+        let cycles = if super::trace_settings().0 != 0 { thread_cycles() } else { None };
         Self { at: Instant::now(), cycles }
     }
 
@@ -70,14 +71,15 @@ struct Dispatch {
 
 #[derive(Clone, Default)]
 pub(super) struct RecordingTrace {
+    full_history: bool,
     pub(super) queued: Option<Instant>,
     pub(super) handoffs: usize,
     finished: Option<Instant>,
     queue_us: u64,
     translate_us: u64,
     longest_chunk_us: u64,
-    // Inline in the optional Arc. Overwrite the oldest entry so CLOSE and
-    // the tail of a long recording are always available.
+    // Trace alone keeps the most recent CAPACITY chunks inline. Hitch detail
+    // needs every span that might intersect a batch, even in a long list.
     history: SmallVec<[(Chunk, Option<Dispatch>); CAPACITY]>,
     pending: Option<Dispatch>,
     overflow: usize,
@@ -93,6 +95,14 @@ pub(super) fn last_done(slots: &[Option<Arc<Recording>>], submit: Instant) -> Op
 }
 
 impl RecordingTrace {
+    pub(super) fn configured() -> Option<Arc<Self>> {
+        let (threshold, detail) = *super::trace_settings();
+        (threshold != 0 || detail.is_some()).then(|| Arc::new(Self {
+            full_history: detail.is_some(),
+            ..Self::default()
+        }))
+    }
+
     pub(super) fn resume(&mut self, now: Instant) {
         if let Some(queued) = self.queued.take() {
             self.pending = Some(Dispatch { queued, resumed: now });
@@ -105,7 +115,7 @@ impl RecordingTrace {
         self.translate_us += us;
         self.longest_chunk_us = self.longest_chunk_us.max(us);
         let entry = (sample, self.pending.take());
-        if self.history.len() < CAPACITY {
+        if self.history.len() < CAPACITY || self.full_history {
             self.history.push(entry);
         } else {
             let (old, _) = std::mem::replace(&mut self.history[self.overflow % CAPACITY], entry);
@@ -211,6 +221,86 @@ impl RecordingTrace {
     }
 }
 
+type Span = (Instant, Instant);
+
+#[derive(Default)]
+pub(super) struct BatchTimes {
+    pub(super) closed_us: u64,
+    pub(super) sent: Option<Span>,
+    blocked: Vec<Span>,
+}
+
+impl BatchTimes {
+    // Recording before Execute is outside HITCH_THIN_WAIT. Within it the
+    // submitter can only block on the front handoff. Do not count placement,
+    // RR drains, inline translation in close(), or uncontended lock calls.
+    pub(super) fn front<'a>(&mut self, list: super::This) -> std::sync::MutexGuard<'a, super::Front> {
+        let mutex = super::front_mutex(list);
+        match mutex.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let start = Instant::now();
+                let g = held(mutex);
+                self.blocked.push((start, Instant::now()));
+                g
+            }
+        }
+    }
+
+    // Clip chunks at both ends of this submission and cut out the prefix
+    // send, as in HITCH_THIN_WAIT. Keep worker elapsed separate from inline
+    // translation. Parallel work counts once in wall, once per worker in exec.
+    pub(super) fn sample(&self, slots: &[Option<Arc<Recording>>], start: Instant, end: Instant) -> Thin {
+        let (before, after) = self.sent.unwrap_or((end, end));
+        let mut sample = Thin::default();
+        let mut spans = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for r in slots.iter().flatten() {
+            if !seen.insert(Arc::as_ptr(r)) {
+                continue;
+            }
+            let inner = held(&r.inner);
+            let Some(t) = &inner.trace else { continue };
+            let mut list = Duration::ZERO;
+            for c in t.chunks() {
+                for (left, right) in [(start, before), (after, end)] {
+                    let a = c.start.max(left);
+                    let b = (c.start + c.duration).min(right);
+                    if a < b {
+                        spans.push((a, b));
+                        list += b - a;
+                        if c.worker {
+                            sample.exec += b - a;
+                        } else {
+                            sample.inline += b - a;
+                        }
+                    }
+                }
+            }
+            sample.max_list = sample.max_list.max(list);
+        }
+        sample.wall = covered(&mut spans);
+        // Front waits occur only at immediate close, before any prefix send.
+        sample.title_rec = self.blocked.iter().map(|&(a, b)| b - a).sum();
+        spans.extend_from_slice(&self.blocked);
+        sample.wait = (before - start) + (end - after);
+        sample.other = sample.wait.saturating_sub(covered(&mut spans));
+        sample
+    }
+}
+
+fn covered(spans: &mut [Span]) -> Duration {
+    spans.sort_unstable();
+    let Some(&(mut cursor, _)) = spans.first() else { return Duration::ZERO };
+    let mut time = Duration::ZERO;
+    for &(a, b) in spans.iter() {
+        time += b.saturating_duration_since(cursor.max(a));
+        cursor = cursor.max(b);
+    }
+    time
+}
+
 #[derive(Default)]
 struct Window {
     translate: Duration,
@@ -261,6 +351,55 @@ mod tests {
 
     fn sample(start: Instant, duration: Duration, closed: bool) -> Chunk {
         Chunk { start, duration, calls: 7, closed, worker: true, tid: 23, cycles: Some(50) }
+    }
+
+    #[test]
+    fn thin_wait_clips_prefix_and_counts_parallel_chunks_and_repeated_lists_once() {
+        let base = Instant::now();
+        let at = |n| base + us(n);
+        let job = |parts: &[(u64, u64, bool)]| {
+            let r = Arc::new(Recording::new(0));
+            let mut t = RecordingTrace::default();
+            for &(a, b, worker) in parts {
+                t.chunk(Chunk { worker, ..sample(at(a), us(b - a), false) });
+            }
+            held(&r.inner).trace = Some(Arc::new(t));
+            r
+        };
+        let first = job(&[(1, 13, true), (15, 28, true), (31, 33, false)]);
+        let second = job(&[(16, 29, true), (34, 41, false)]);
+        let slots = [Some(first.clone()), None, Some(second), Some(first)];
+        let batch = BatchTimes {
+            sent: Some((at(20), at(25))),
+            blocked: vec![(at(12), at(15))],
+            ..Default::default()
+        };
+        // [10,20) and [25,40). Worker spans of 11 and 8 us overlap.
+        // [13,15) is title-only. Gaps [29,31) and [33,34) are neither.
+        assert_eq!(batch.sample(&slots, at(10), at(40)), Thin {
+            wait: us(25), title_rec: us(3), exec: us(19), inline: us(8), max_list: us(14),
+            wall: us(20), other: us(3),
+        });
+        // Deferred finish starts after close. Nothing from the earlier work
+        // or the queue delay may leak into this second measurement.
+        let deferred = BatchTimes::default().sample(&slots, at(30), at(40));
+        assert_eq!(deferred, Thin {
+            wait: us(10), inline: us(8), max_list: us(6), wall: us(8), other: us(2),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn thin_wait_keeps_chunks_before_the_trace_tail() {
+        let start = Instant::now();
+        let mut t = RecordingTrace { full_history: true, ..Default::default() };
+        for i in 0..130 {
+            t.chunk(sample(start + us(i * 2), us(1), i == 129));
+        }
+        let r = Arc::new(Recording::new(0));
+        held(&r.inner).trace = Some(Arc::new(t));
+        let batch = BatchTimes::default().sample(&[Some(r)], start, start + us(260));
+        assert_eq!((batch.exec, batch.max_list, batch.wall, batch.other), (us(130), us(130), us(130), us(130)));
     }
 
     #[test]

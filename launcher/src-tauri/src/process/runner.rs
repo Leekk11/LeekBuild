@@ -120,6 +120,18 @@ impl Drop for EndOnPanic {
     }
 }
 
+fn auto_companions(
+    config: &Config,
+    kind: Kind,
+    no_mods: bool,
+) -> impl Iterator<Item = &crate::mods::CompanionMod> {
+    let enabled = kind == Kind::Play && !no_mods && !config.launch.disable_native_mods;
+    config
+        .companion_mods
+        .iter()
+        .filter(move |item| enabled && item.auto_launch)
+}
+
 impl Runner {
     fn reserve(&self, kind: Kind) -> Result<Operation> {
         let mut active = self.active.lock().unwrap();
@@ -397,11 +409,7 @@ impl Runner {
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
             }
         }
-        let report = self.execute(
-            first,
-            output,
-            kind == Kind::Play && config.launch.auto_minimize,
-        )?;
+        let report = self.execute(first, output, config)?;
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
             && !self.active.lock().unwrap().cancelled
@@ -409,7 +417,7 @@ impl Runner {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
                 let recheck = planned(ctx, config, root, kind, false)?;
-                return self.execute(recheck, output, false);
+                return self.execute(recheck, output, config);
             }
         }
         if self.should_translate(kind, &report, &config.launch.prepare_mode)? {
@@ -419,7 +427,7 @@ impl Runner {
             output.note("This runtime uses translate. Compatibility mode may leave the gameplay cache unchanged.");
             self.check_cancelled()?;
             let fallback = planned(ctx, config, root, kind, true)?;
-            let mut report = self.execute(fallback, output, false)?;
+            let mut report = self.execute(fallback, output, config)?;
             report.compatibility_mode = true;
             return Ok(report);
         }
@@ -449,18 +457,17 @@ impl Runner {
         Ok(report.unknown_prepare)
     }
 
-    fn execute(
-        &self,
-        command: Command,
-        output: &mut Output,
-        minimize_window: bool,
-    ) -> Result<RunReport> {
+    fn execute(&self, command: Command, output: &mut Output, config: &Config) -> Result<RunReport> {
         self.check_cancelled()?;
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let mut running = crate::platform::RunningChild::spawn(command, &mut output.installation)?;
+        let minimize_window = config.launch.auto_minimize;
+        let spawned = Instant::now();
+        let mut companions =
+            auto_companions(config, output.status.kind, crate::mods::native_override());
         // The Unix wrapper's PID cannot identify a guest crash record.
         let pid = if !crate::platform::WRAPPED {
             running.child.id()
@@ -574,6 +581,19 @@ impl Runner {
                 if exit.is_some() {
                     output.installation.reaped();
                     exited_at = Some(Instant::now());
+                } else if !cancelled
+                    && !crate::platform::WRAPPED
+                    && spawned.elapsed() >= Duration::from_secs(4)
+                    && let Some(item) = companions.next()
+                {
+                    // This background worker polls the actual child handle. Launch
+                    // at most one per live poll, never after exit or a Stop request.
+                    if let Err(error) = crate::mods::launch_companion(item) {
+                        output.note(format!(
+                            "Could not start companion {}: {error:#}",
+                            item.name
+                        ));
+                    }
                 }
             }
             if lines.is_empty()
@@ -600,6 +620,26 @@ impl Runner {
             diagnostics,
         })
     }
+}
+
+#[test]
+fn companions_only_follow_play_when_both_mod_switches_allow_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let exe = dir.path().join("trainer.exe");
+    fs::write(&exe, [])?;
+    let mut config = Config::default();
+    let item = crate::mods::inspect_companion(&exe)?;
+    config.companion_mods.push(item);
+    assert_eq!(auto_companions(&config, Kind::Play, false).count(), 0);
+    config.companion_mods[0].auto_launch = true;
+    assert_eq!(auto_companions(&config, Kind::Play, false).count(), 1);
+    assert_eq!(auto_companions(&config, Kind::Play, true).count(), 0);
+    for kind in [Kind::Shaders, Kind::Profile] {
+        assert_eq!(auto_companions(&config, kind, false).count(), 0);
+    }
+    config.launch.disable_native_mods = true;
+    assert_eq!(auto_companions(&config, Kind::Play, false).count(), 0);
+    Ok(())
 }
 
 #[test]

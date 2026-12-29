@@ -356,9 +356,10 @@ fn save_config(
     app: AppHandle,
     state: State<'_, Launcher>,
     memory: State<'_, window_state::Memory>,
-    config: Config,
+    mut config: Config,
 ) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
+    reply(config.restore_companions(&state.base))?;
     reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
     window_state::sync_windows_chrome(&app, &config.theme);
@@ -368,7 +369,7 @@ fn save_config(
 #[tauri::command]
 fn edit_profile(
     state: State<'_, Launcher>,
-    config: Config,
+    mut config: Config,
     action: profiles::Action,
 ) -> Reply<(Config, Values)> {
     let (_operation, _settings) = begin_operation(&state, "profile-busy")?;
@@ -376,6 +377,7 @@ fn edit_profile(
         return Err("profile-busy".into());
     }
     reply(platform::ready(&state.base))?;
+    reply(config.restore_companions(&state.base))?;
     profiles::edit(&state.base, config, action).map_err(|error| error.to_string())
 }
 
@@ -489,7 +491,10 @@ fn guarded_start(
     // Only the owner may load (and potentially migrate) saved settings. Hold
     // the same guards for that read and the entire Play preflight.
     let config = match config {
-        Some(config) => config,
+        Some(mut config) => {
+            reply(config.restore_companions(&state.base))?;
+            config
+        }
         None => reply(Config::load(&state.base))?,
     };
     start(config)
@@ -864,8 +869,80 @@ fn open_link(name: String) -> Reply<()> {
 }
 
 #[tauri::command]
-fn list_mods(config: Config) -> mods::ModList {
-    mods::list(&config)
+async fn list_mods(state: State<'_, Launcher>, mut config: Config) -> Reply<mods::ModList> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply(config.restore_companions(&base))?;
+        Ok(mods::list(&config))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn inspect_companion_mod(path: PathBuf) -> Reply<mods::CompanionMod> {
+    async_runtime::spawn_blocking(move || reply(mods::inspect_companion(&path)))
+        .await.map_err(|e| e.to_string())?
+}
+
+// The same operation lock protects the DLL transaction and the saved list.
+async fn edit_mod<T: Send + 'static>(
+    state: State<'_, Launcher>,
+    edit: impl FnOnce(&Path, &mut Config) -> Result<T> + Send + 'static,
+) -> Reply<T> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || change_mod(&state, || {
+        platform::ready(&state.base)?;
+        let mut config = Config::load(&state.base)?;
+        edit(&state.base, &mut config)
+    })).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn add_companion_mod(state: State<'_, Launcher>, path: PathBuf, install_bridge: Option<bool>) -> Reply<()> {
+    edit_mod(state, move |base, config| mods::add_companion(base, config, &path, install_bridge.unwrap_or(true))).await
+}
+
+#[tauri::command]
+async fn toggle_companion_mod(state: State<'_, Launcher>, id: String, auto_launch: bool) -> Reply<()> {
+    edit_mod(state, move |base, config| mods::toggle_companion(base, config, &id, auto_launch)).await
+}
+
+#[tauri::command]
+async fn install_companion_bridge(state: State<'_, Launcher>, id: String) -> Reply<()> {
+    edit_mod(state, move |base, config| mods::install_bridge(base, config, &id)).await
+}
+
+#[tauri::command]
+async fn remove_companion_mod(state: State<'_, Launcher>, id: String, remove_bridge: bool) -> Reply<()> {
+    edit_mod(state, move |base, config| mods::remove_companion(base, config, &id, remove_bridge)).await
+}
+
+#[tauri::command]
+async fn move_root_xinput(state: State<'_, Launcher>) -> Reply<()> {
+    edit_mod(state, |_, config| mods::move_root_xinput(config)).await
+}
+
+#[tauri::command]
+async fn add_native_mod(state: State<'_, Launcher>, path: PathBuf) -> Reply<String> {
+    edit_mod(state, move |_, config| mods::add_native(config, &path)).await
+}
+
+#[tauri::command]
+async fn launch_companion_mod(state: State<'_, Launcher>, id: String) -> Reply<()> {
+    // Manual launch also works while the game is running. Never accept a path here.
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _settings = settings_write(&state.settings_io)?;
+        let config = reply(Config::read_saved(&state.base))?.unwrap_or_default();
+        let item = config.companion_mods.iter().find(|item| item.id == id)
+            .ok_or("This companion is no longer listed. Refresh and try again.")?;
+        reply(mods::launch_companion(item))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_companion_folder(state: State<'_, Launcher>, id: String) -> Reply<()> {
+    let config = reply(Config::read_saved(&state.base))?.unwrap_or_default();
+    reply(mods::companion_folder(&config, &id).and_then(open_directory))
 }
 
 // Serialize changes with Play, shader preparation, save imports and updates.
@@ -1077,6 +1154,15 @@ fn main() {
             open_logs,
             open_cache,
             list_mods,
+            inspect_companion_mod,
+            add_companion_mod,
+            toggle_companion_mod,
+            install_companion_bridge,
+            remove_companion_mod,
+            launch_companion_mod,
+            open_companion_folder,
+            move_root_xinput,
+            add_native_mod,
             check_mods_dir,
             toggle_mod,
             open_mods_folder,

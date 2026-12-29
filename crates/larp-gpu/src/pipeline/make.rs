@@ -1002,9 +1002,8 @@ impl Pending {
             .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
     }
 
-    /// Whether this pipeline is a non-lasting depth-tested world geometry,
-    /// depth-only/shadow, or quad-mask geometry pipeline that can compile
-    /// asynchronously without stalling the frame.
+    /// Only non-lasting depth-tested color geometry can skip its wait here.
+    /// Depth-only shadow draws must populate the shadow cache.
     fn is_async_geometry(&self) -> bool {
         !self.lasting()
             && self
@@ -1264,9 +1263,9 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
         return Some(made);
     }
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
         #[cfg(feature = "diagnostics")]
         let _ = p.evidence.requested_at.set(Instant::now());
         if !p.computes() {
@@ -1277,8 +1276,8 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
             super::created::note_quad(&base.key);
         }
     }
-    start(p, REQUESTED);
-    wait_until_ready(p, frame);
+    let already_making = start(p, REQUESTED);
+    wait_until_ready(p, frame, first && already_making);
     let result = p.made.get();
     #[cfg(feature = "replay")]
     if result.is_none() && crate::capture::folder().is_some() {
@@ -1299,7 +1298,7 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
     result
 }
 
-fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
+fn wait_until_ready(p: &Arc<Pending>, frame: u64, first_during_make: bool) {
     if p.culls() {
         wait_for(p, frame);
     } else if p.slow.load(Ordering::Relaxed) {
@@ -1311,6 +1310,13 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
         let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
         if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
             wait_for(p, frame);
+        } else if first_during_make && live_pso_priority() && !bulk_building()
+            && let Some(slots) = PIPELINE_WORKER_SLOTS.get()
+        {
+            // A preload already taken by a worker cannot move to REQUESTED.
+            // This draw won't enter wait_for_worker to donate priority. Match
+            // a live job's NORMAL only for this owner's epoch, outside QUEUE.
+            donate_priority(p, slots, 0);
         }
     } else {
         wait(p, frame);
@@ -1318,6 +1324,11 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
             wait_lasting(p, frame);
         }
     }
+}
+
+fn live_pso_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::env_default_on("LARP_OPT_LIVE_PSO_PRIO", "live PSO priority"))
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -3392,18 +3403,19 @@ fn claim_without_workers(p: &Pending, priority: u8) -> bool {
 }
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
-/// changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+/// changes and worker claims happen under the same lock. Returns true if
+/// a make had already begun, beyond the reach of queue promotion.
+fn start(p: &Arc<Pending>, priority: u8) -> bool {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
+        return false;
     }
     if !workers() {
         if claim_without_workers(p, priority) {
             p.make_caught();
         }
-        return;
+        return false;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
@@ -3413,6 +3425,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         for work in Work::wake_targets(priority) {
             work.signal().notify_one();
         }
+        false
+    } else {
+        p.queue_state.load(Ordering::Relaxed) == MAKING
     }
 }
 
@@ -4557,7 +4572,7 @@ mod tests {
         // A second request must leave the slow job for a worker, even if
         // it could otherwise be claimed for synchronous compilation.
         p.queue_state.store(REQUESTED, Ordering::Relaxed);
-        wait_until_ready(&p, 43);
+        wait_until_ready(&p, 43, false);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), REQUESTED);
         assert!(p.made.get().is_none());
 
@@ -4673,6 +4688,85 @@ mod tests {
     }
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn v7_live_async_request_promotes_only_the_running_preload() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+
+        const TEST: &str = "pipeline::make::tests::v7_live_async_request_promotes_only_the_running_preload";
+        for enabled in [true, false] {
+            if crate::descriptor::stage::run_isolated_with(TEST, |cmd| {
+                cmd.env_remove("LARP_OPT_LIVE_PSO_PRIO").env("LARP_QUAD_VARIANT_WAIT", "0");
+                if !enabled {
+                    cmd.env("LARP_OPT_LIVE_PSO_PRIO", "0");
+                }
+            }) {
+                continue;
+            }
+            // Exercise the non-blocking branch with a real, registered thread,
+            // without a device, worker pool or title. This process is isolated.
+            static BEAT: AtomicU64 = AtomicU64::new(0);
+            HEARTBEAT.store(BEAT.as_ptr() as usize, Ordering::Relaxed);
+            let enabled = std::env::var_os("LARP_OPT_LIVE_PSO_PRIO").is_none();
+            assert_eq!(live_pso_priority(), enabled);
+            let slots = PIPELINE_WORKER_SLOTS.get_or_init(|| Box::new([WorkerSlot::new()]));
+            let _registration = slots[0].register_current_thread();
+            // SAFETY: this test thread queries its own priority synchronously.
+            let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let mut queue = Queue::new();
+            let base = Arc::new(Pending::new(Vec::new(), None));
+            let p = Arc::new(Pending::quad_of(&base));
+            assert_eq!(queue.push(&p, QUEUED), Some(true));
+            let (job, requested) = queue.pop_any(0).unwrap();
+            assert!(!requested);
+            let mut current = Some(false);
+            assert!(set_compile_priority(-1));
+            let mut guard = PipelineOwnerGuard::begin(job, &slots[0], 0, requested, false, &mut current);
+            guard.prepare();
+            assert_eq!(queue.push(&p, REQUESTED), None);
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+            assert!(!queue.has_jobs());
+            let request = |first| std::thread::scope(|s| {
+                s.spawn(|| wait_until_ready(&p, 42, first)).join().unwrap();
+            });
+            request(false);
+            assert_eq!(priority(), -1);
+            HOLD.store(true, Ordering::Relaxed);
+            request(true);
+            assert_eq!(priority(), -1);
+            HOLD.store(false, Ordering::Relaxed);
+            request(true);
+            assert_eq!(priority(), if enabled { 0 } else { -1 });
+            drop(guard);
+            assert_eq!(priority(), -1);
+            let successor = PipelineOwnerGuard::begin(base, &slots[0], 0, false, false, &mut current);
+            request(true);
+            assert_eq!(priority(), -1);
+            drop(successor);
+            return;
+        }
+    }
+
+    #[test]
+    fn v7_live_draw_and_dispatch_overtake_background_without_duplicate_claims() {
+        let mut queue = Queue::new();
+        let compute = || Arc::new(Pending::new(vec![test_shader("compute", "0123456789abcdef")], None));
+        let background = compute();
+        let draw = Arc::new(Pending::new(Vec::new(), None));
+        let dispatch = compute();
+        for p in [&background, &draw, &dispatch] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        for p in [&draw, &dispatch] {
+            assert_eq!(queue.push(p, REQUESTED), Some(false));
+            assert_eq!(queue.push(p, REQUESTED), None);
+        }
+        assert!(Arc::ptr_eq(&queue.pop_requested(2).unwrap(), &draw));
+        let (live, requested) = queue.pop_any(0).unwrap();
+        assert!(requested && Arc::ptr_eq(&live, &dispatch));
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &background));
+        assert!(queue.pop(0).is_none());
+    }
 
     #[test]
     fn requested_jobs_run_normal_and_only_the_matching_owner_inherits_priority() {

@@ -372,3 +372,7 @@
     display: none;
   }
 }
+
+.lb-frame .looks .look.is-recommended {
+  box-shadow: inset 0 0 0 1.5px rgba(245, 166, 35, 0.72), 0 0 18px -6px rgba(245, 166, 35, 0.35);
+}

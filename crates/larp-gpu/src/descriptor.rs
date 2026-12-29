@@ -753,11 +753,22 @@ type LivePages = [std::sync::OnceLock<Box<[AtomicU32]>>; 1024];
 static LIVE_VIEWS: LivePages = [const { std::sync::OnceLock::new() }; 1024];
 
 #[inline]
+fn view_l1_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_VIEW_L1"))
+}
+
+#[inline]
+fn registry_alive(i: u32, generation: u32) -> bool {
+    generation != 0 && LIVE_VIEWS.get(i as usize / LIVE_PAGE)
+        .and_then(|page| page.get())
+        .is_some_and(|page| page[i as usize % LIVE_PAGE].load(std::sync::atomic::Ordering::Acquire) == generation)
+}
+
+#[inline]
 fn view_alive(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
-        0 => generation != 0 && LIVE_VIEWS.get(i as usize / LIVE_PAGE)
-            .and_then(|page| page.get())
-            .is_some_and(|page| page[i as usize % LIVE_PAGE].load(std::sync::atomic::Ordering::Acquire) == generation),
+        0 => fast_write_enabled() && registry_alive(i, generation),
         CONSTANT => true,
         // Only ordinary permanent shapes. Expiring frame names and mip
         // handles must go through the full lookup and registry judgement.
@@ -1181,7 +1192,7 @@ impl Views {
     fn mark_live(&self, i: u32, generation: u32) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let Some(page) = self.live.and_then(|pages| pages.get(i as usize / LIVE_PAGE)) else { return };
-        if !fast_write_enabled() {
+        if !fast_write_enabled() && !view_l1_enabled() {
             return;
         }
         let page = page.get_or_init(|| (0..LIVE_PAGE).map(|_| AtomicU32::new(0)).collect());
@@ -1967,15 +1978,43 @@ pub(crate) fn forget(resource: usize) {
     stage::retire_released(&staged);
 }
 
+// Only ordinary registry entries, never frame names or mip handles. The
+// cached value owns no resource. Just as on the locked read, the caller
+// must keep the resource alive through its use. A wrapped generation is
+// permanently uncacheable (Views::revoke).
+const VIEW_WAYS: usize = 32;
+thread_local! {
+    static VIEW_L1: std::cell::RefCell<[Option<(u32, u32, View)>; VIEW_WAYS]> =
+        const { std::cell::RefCell::new([const { None }; VIEW_WAYS]) };
+}
+
+fn registry_view(i: u32, generation: u32) -> Option<View> {
+    let cache = view_l1_enabled();
+    let way = i as usize % VIEW_WAYS;
+    if cache && let Some(view) = VIEW_L1.with_borrow(|entries| {
+        let (key, stamp, view) = entries[way].as_ref()?;
+        (*key == i && *stamp == generation && registry_alive(i, generation)).then(|| view.clone())
+    }) {
+        return Some(view);
+    }
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let (view, current) = views.list.get(i as usize)?;
+    if *current != generation {
+        return None;
+    }
+    // A free slot already has its *next* generation but still holds the
+    // old value. Never cache it, even for a malformed record naming it.
+    if cache && registry_alive(i, generation) {
+        VIEW_L1.with_borrow_mut(|entries| entries[way] = Some((i, generation, view.clone())));
+    }
+    Some(view.clone())
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
-        0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
-        }
+        0 => registry_view(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
         _ => None,
@@ -2536,7 +2575,7 @@ fn copy_with_header(dst: u64, src: u64, step: u64) -> [u32; 3] {
 /// never a striped read, wait or mirror. The guard ends before the next
 /// group and every saved header expects the same completion for its group.
 #[inline]
-fn copy_stripe_runs<const STEP: u64>(dst: u64, count: u32, back: bool, mut copy: impl FnMut(u32, u64)) {
+fn write_stripe_runs<const STEP: u64>(dst: u64, count: u32, back: bool, mut run: impl FnMut(u32, u32, u64)) {
     const { assert!(matches!(STEP, 16 | 32)) };
     let slots = (32 << COARSE_STRIPE_SHIFT) / STEP as u32;
     debug_assert_eq!(stripe_shift(), COARSE_STRIPE_SHIFT);
@@ -2547,11 +2586,32 @@ fn copy_stripe_runs<const STEP: u64>(dst: u64, count: u32, back: bool, mut copy:
         let within = (handle / STEP) as u32 & (slots - 1);
         let n = left.min(if back { within + 1 } else { slots - within });
         let (_writing, before) = begin_write(handle);
+        run(first, n, before);
+        left -= n;
+    }
+}
+
+#[inline]
+fn copy_stripe_runs<const STEP: u64>(dst: u64, count: u32, back: bool, mut copy: impl FnMut(u32, u64)) {
+    write_stripe_runs::<STEP>(dst, count, back, |first, n, before| {
         for k in 0..n {
             copy(if back { first - k } else { first + k }, before);
         }
-        left -= n;
-    }
+    });
+}
+
+/// Without header hints an entire stripe can move as one memmove. Use
+/// the same guard boundaries and order as per-slot copies, including for
+/// overlapping ranges and placements offset from a stripe boundary.
+fn move_stripe_runs<const STEP: u64>(dst: u64, src: u64, count: u32, back: bool) {
+    write_stripe_runs::<STEP>(dst, count, back, |first, n, _| {
+        let offset = u64::from(if back { first - (n - 1) } else { first }) * STEP;
+        // SAFETY: this stripe is a subrange of the supplied descriptor
+        // slots. copy permits overlap and u8 requires no alignment.
+        unsafe {
+            std::ptr::copy((src + offset) as *const u8, (dst + offset) as *mut u8, n as usize * STEP as usize);
+        }
+    });
 }
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
@@ -2590,7 +2650,14 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             }
         };
         if matches!(kind, VIEWS_KIND | SAMPLERS) && count > 1 && stripe_shift() == COARSE_STRIPE_SHIFT {
-            if kind == SAMPLERS {
+            static MEMMOVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !capture && *MEMMOVE.get_or_init(|| crate::draw::opt_flag("LARP_OPT_DESCRIPTOR_MEMMOVE")) {
+                if kind == SAMPLERS {
+                    move_stripe_runs::<16>(dst, src, count, back);
+                } else {
+                    move_stripe_runs::<32>(dst, src, count, back);
+                }
+            } else if kind == SAMPLERS {
                 copy_stripe_runs::<16>(dst, count, back, copy);
             } else {
                 copy_stripe_runs::<32>(dst, count, back, copy);
@@ -3003,6 +3070,61 @@ mod shader_heap_tests {
 #[cfg(test)]
 mod placed_view_tests {
     use super::*;
+
+    #[test]
+    fn view_l1_checks_full_key_and_revocation_even_without_copy_hints() {
+        let test = "descriptor::placed_view_tests::view_l1_checks_full_key_and_revocation_even_without_copy_hints";
+        if stage::tests::run_isolated_with(test, |cmd| {
+            cmd.env("LARP_OPT_VIEW_L1", "1").env("LARP_COPY_SIMPLE_FAST_WRITE", "0");
+        }) {
+            return;
+        }
+        let first = View::Shader(17, None);
+        let [i, generation] = words_for(first.clone());
+        assert!(registry_alive(i, generation));
+        assert!(!view_alive(i, generation), "copy hints stay off");
+        assert_eq!(view_at(i, generation), Some(first.clone()));
+        assert_eq!(VIEW_L1.with_borrow(|ways| ways[i as usize % VIEW_WAYS].clone()), Some((i, generation, first.clone())));
+        for r in 1..=VIEW_WAYS {
+            let other = View::Shader(100 + r, None);
+            let [j, g] = words_for(other.clone());
+            assert_eq!(view_at(j, g), Some(other));
+        }
+        assert_eq!(view_at(i, generation), Some(first));
+        std::thread::spawn(|| forget(17)).join().unwrap();
+        assert_eq!(view_at(i, generation), None);
+        let next = View::Shader(23, None);
+        let [j, stamp] = words_for(next.clone());
+        assert_eq!(j, i);
+        assert_ne!(stamp, generation);
+        assert_eq!(view_at(i, generation), None);
+        assert_eq!(view_at(j, stamp), Some(next));
+        VIEWS.lock().unwrap().revoke(j, GENERATIONS);
+        VIEWS.lock().unwrap().mark_live(j, stamp);
+        assert!(!registry_alive(j, stamp), "wrapped generation must stay uncached");
+    }
+
+    #[test]
+    fn stripe_memmove_matches_byte_copy_across_unaligned_boundaries_in_both_directions() {
+        let test = "descriptor::placed_view_tests::stripe_memmove_matches_byte_copy_across_unaligned_boundaries_in_both_directions";
+        if stage::tests::run_isolated_with(test, |cmd| {
+            cmd.env("LARP_OPT_DESCRIPTOR_MEMMOVE", "1").env("LARP_DESCRIPTOR_COARSE_STRIPES", "1");
+        }) {
+            return;
+        }
+        let mut data: [u8; 2048] = std::array::from_fn(|i| (i ^ (i >> 8)) as u8);
+        let base = data.as_mut_ptr() as u64;
+        for (kind, step) in [(VIEWS_KIND, 32), (SAMPLERS, 16)] {
+            for (from, to) in [(0, 3), (3, 0), (59, 59), (7, 311), (311, 7)] {
+                for count in [2, 8, 16, 33, 48] {
+                    let mut expected = data;
+                    expected.copy_within(from..from + count * step, to);
+                    copy_simple(std::ptr::null(), count as u32, base + to as u64, base + from as u64, kind);
+                    assert_eq!(data, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn uninit_table_batch_initializes_only_the_requested_slots() {

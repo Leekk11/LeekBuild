@@ -28,6 +28,8 @@
 //! page and has the instruction run again, and the count is in the memory
 //! line ([`figures`]).
 
+pub mod lazy;
+
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};

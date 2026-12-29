@@ -75,31 +75,48 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-/// `LARP_ASYNC_COMPUTE=1`: run the title's compute queues on a true D3D12
-/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with compute-typed allocators/lists
-/// and sanitized compute barriers) so compute work can overlap graphics on GPU.
-/// Disabled when `LARP_ONE_QUEUE=1`.
+/// `LARP_ASYNC_COMPUTE=1` (default) submits the title's compute work on a
+/// COMPUTE queue with matching lists, allocators and sanitized barriers.
+/// With 0 it runs on a second DIRECT queue. `LARP_ONE_QUEUE=1` routes it to
+/// graphics in either case. None of these switches creates work in the title.
 pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
-        let on = !one()
-            && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
-                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-                _ => true,
-            };
+        if one() {
+            return false;
+        }
+        let on = crate::perf_flags::default_on_flag(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
         if on {
             tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+        } else {
+            tracing::info!("host queues: compute submissions use a second DIRECT queue (LARP_ASYNC_COMPUTE=0)");
         }
         on
     })
+}
+
+#[test]
+fn async_queue_modes() {
+    // Each process caches both switches. Check routing and list types together.
+    for (single, requested) in [("0", None), ("0", Some("1")), ("0", Some("0")), ("0", Some(" Off ")), ("1", Some("1"))] {
+        if crate::descriptor::stage::run_isolated_with("queues::async_queue_modes", |cmd| {
+            cmd.env("LARP_ONE_QUEUE", single).env_remove("LARP_ASYNC_COMPUTE");
+            if let Some(value) = requested {
+                cmd.env("LARP_ASYNC_COMPUTE", value);
+            }
+        }) {
+            continue;
+        }
+        let one = std::env::var("LARP_ONE_QUEUE").unwrap() == "1";
+        let compute = !one && matches!(std::env::var("LARP_ASYNC_COMPUTE").as_deref(), Err(_) | Ok("1"));
+        assert_eq!(for_kind(0), GRAPHICS);
+        assert_eq!(for_kind(2), if one { GRAPHICS } else { COMPUTE });
+        assert_eq!(compute_type(), if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT });
+        assert_eq!(allocator_kind(false), crate::allocators::DIRECT);
+        assert_eq!(allocator_kind(true), if compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT });
+        assert_eq!(told_by_list(), one || compute);
+        return;
+    }
 }
 
 /// Whether a host list's type tells the host queue it runs on: not where the title's compute

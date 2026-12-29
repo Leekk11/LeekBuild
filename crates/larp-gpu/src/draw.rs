@@ -999,6 +999,9 @@ pub(crate) struct State {
     /// there last, what describes it, and the list of a transient one
     /// ([`SlotTable`]).
     table_slots: [Vec<SlotTable>; 2],
+    // Only transient bindings can alias a new fill. Kept across tables_done,
+    // like SlotTable::described, and forgotten at each new title segment.
+    transient_slots: [u64; 2],
     /// The lists of the title's persistent tables, direct-indexed for dense
     /// table indices (`0..PERSISTENT_FAST`), with a hash-map fallback for any
     /// higher index: avoids per-draw hash lookups in `stage_lists`.
@@ -1163,6 +1166,7 @@ struct DrawFlags {
     bind_plan: bool,
     pso_l1: bool,
     fixed_replay: bool,
+    table_mask: bool,
     carry_stream_isolate: bool,
     transient_keep_on_stream: bool,
     #[cfg(target_arch = "x86_64")]
@@ -1189,10 +1193,12 @@ impl Default for DrawFlags {
         static SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static PSO_L1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static TABLE_MASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static FIXED_REPLAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static BIND_PLAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Self {
             pso_l1: *PSO_L1.get_or_init(|| opt_flag("LARP_OPT_PSO_L1")),
+            table_mask: *TABLE_MASK.get_or_init(|| opt_flag("LARP_OPT_TABLE_MASK")),
             fixed_replay: *FIXED_REPLAY.get_or_init(|| opt_flag("LARP_OPT_FIXED_REPLAY")),
             bind_plan: *BIND_PLAN.get_or_init(|| crate::perf_flags::env_default_on("LARP_BIND_PLAN", "reuse pipeline bind requirements")),
             carry_stream_isolate: *ISOLATE.get_or_init(|| opt_flag("LARP_CARRY_STREAM_ISOLATE")),
@@ -7390,6 +7396,7 @@ impl State {
             transient_tables,
             root_uav_slots,
             table_slots,
+            transient_slots,
             persistent_fast,
             persistent_used,
             persistent,
@@ -7508,6 +7515,7 @@ impl State {
         staged_memo.invalidate();
         transient_tables.invalidate();
         root_uav_slots.reuse();
+        *transient_slots = [0; 2];
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         built_pool.recycle_fast(persistent_fast, persistent_used);
         for (_, built) in persistent.drain() {
@@ -7680,6 +7688,7 @@ impl State {
             transient_tables: _,
             root_uav_slots: _,
             table_slots,
+            transient_slots,
             persistent_fast: _,
             persistent_used: _,
             persistent: _,
@@ -7801,6 +7810,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         // The tables the title bound: a new list has none bound.
+        *transient_slots = [0; 2];
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         // Only adjacent indirect executions of one recording share a clamp.
         *clamp_run = None;
@@ -8126,13 +8136,7 @@ impl State {
             let next_gen = cache.transient_fill_gen;
             let mut lazy_end: Option<u64> = count.map(|n| handle.saturating_add(u64::from(n) * 32));
             for (ci, group) in self.table_slots.iter_mut().enumerate() {
-                for (si, other) in group.iter_mut().enumerate() {
-                    if ci == set_idx && si == s {
-                        continue;
-                    }
-                    if !matches!(other.described, Described::Transient(_)) {
-                        continue;
-                    }
+                let mut invalidate = |other: &mut SlotTable| {
                     if wrapped {
                         // `bump_generation` already invalidated pre-wrap cache entries;
                         // re-seat non-overlapping slots at `next_gen` so they keep per-slot caching.
@@ -8165,7 +8169,27 @@ impl State {
                             other.built.made = false;
                         }
                     }
+                };
+                if self.flags.table_mask && group.len() <= 64 {
+                    let mut mask = self.transient_slots[ci];
+                    if ci == set_idx {
+                        mask &= !(1 << s);
+                    }
+                    while mask != 0 {
+                        let i = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        invalidate(&mut group[i]);
+                    }
+                } else {
+                    for (si, other) in group.iter_mut().enumerate() {
+                        if (ci != set_idx || si != s) && matches!(other.described, Described::Transient(_)) {
+                            invalidate(other);
+                        }
+                    }
                 }
+            }
+            if self.flags.table_mask && s < 64 {
+                self.transient_slots[set_idx] |= 1 << s;
             }
             let at = &mut self.table_slots[set_idx][s];
             at.used = true;
@@ -8179,6 +8203,9 @@ impl State {
             let at = &mut self.table_slots[set_idx][s];
             at.used = true;
             if at.table != handle || at.described == Described::None {
+                if self.flags.table_mask && s < 64 {
+                    self.transient_slots[set_idx] &= !(1 << s);
+                }
                 at.built.prior |= at.built.made;
                 (at.table, at.described, at.built.made, at.fill_gen, at.transient_count) =
                     (handle, crate::tablefill::unfilled(handle), false, 0, None);
@@ -18071,6 +18098,49 @@ mod tests {
             assert_eq!(inputs.captured, [0; 4]);
             assert!(inputs.get(&view).is_none());
             assert!(!inputs.current(scope), "a stale answer was restamped");
+        }
+    }
+
+    #[test]
+    fn v6_table_mask_matches_full_walk_across_rebinds_wrap_and_segments() {
+        let mut slow = State::default();
+        let mut fast = State::default();
+        slow.flags.table_mask = false;
+        fast.flags.table_mask = true;
+        let mut layout = [0u8; 24];
+        layout[8] = 4;
+        let note = Some(layout.as_ptr() as u64);
+        for i in 0..512usize {
+            let point = i % 2;
+            let slot = [0, 63, 27, 19, 63, 1, 31, 0, 64, 87][i % (if i < 300 { 8 } else { 10 })];
+            let handle = 0x1000 + 32 * ((i * 7 % 17) as u64);
+            let count = [None, Some(4), Some(0), Some(1)][i % 4];
+            for state in [&mut fast, &mut slow] {
+                state.flags.unified = i % 3 != 0;
+                match i {
+                    120 => state.promoted_stage_cache.transient_fill_gen = u64::MAX,
+                    150 => state.begin_segment_state(std::ptr::null_mut()),
+                    230 => state.clear(),
+                    _ => {}
+                }
+                let fill = if i % 7 == 0 { None } else { note };
+                state.set_table_noted_count(point != 0, slot, handle, fill, count);
+                let bound = &mut state.table_slots[point][slot as usize];
+                if fill.is_some() {
+                    bound.built.count = 4;
+                    bound.built.made = true;
+                }
+                if i % 5 == 0 {
+                    state.set_table_noted_count(point != 0, slot, handle, None, None);
+                }
+            }
+            for (a, b) in fast.table_slots.iter().zip(&slow.table_slots) {
+                assert_eq!(a.len(), b.len());
+                for (x, y) in a.iter().zip(b) {
+                    let key = |v: &SlotTable| (v.table, v.described, v.fill_gen, v.built.made, v.built.prior);
+                    assert_eq!(key(x), key(y), "step {i}");
+                }
+            }
         }
     }
 

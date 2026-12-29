@@ -518,7 +518,7 @@ pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> 
     if vram_gb <= 0.0 {
         None
     } else if vram_gb < 7.0 {
-        Some(("series-s", "2 levels down"))
+        Some(("series-s", "1 level down"))
     } else if vram_gb < 11.0 {
         Some(("series-s", "default"))
     } else {
@@ -1268,7 +1268,7 @@ mod shared_tests {
 
     #[test]
     fn presets_follow_vram() {
-        assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
+        assert_eq!(recommended_preset(5.9), Some(("series-s", "1 level down")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(12.0), None);

@@ -246,6 +246,71 @@ fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
 
+// Misses are local to a waiting thread. Keep probing periodically to
+// recover when fence latency falls again. No extra polling on a fast hit.
+thread_local! {
+    static FENCE_MISSES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn fence_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_OPT_FENCE_BACKOFF").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[inline]
+fn spin_fence(expected: u64, adaptive: bool, mut load: impl FnMut() -> u64) -> u64 {
+    let misses = if adaptive { FENCE_MISSES.get() } else { 0 };
+    let spins = if misses >= 4 && !misses.is_multiple_of(16) { 8 } else { 64 };
+    let mut observed = 0;
+    for _ in 0..spins {
+        std::hint::spin_loop();
+        observed = load();
+        if observed == u64::MAX {
+            return observed;
+        }
+        if fence_reached(observed, expected) {
+            if adaptive {
+                FENCE_MISSES.set(0);
+            }
+            return observed;
+        }
+    }
+    if adaptive {
+        FENCE_MISSES.set(misses.wrapping_add(1));
+    }
+    observed
+}
+
+#[test]
+fn v6_fence_spin_backoff_keeps_a_periodic_probe_and_recovers_on_a_hit() {
+    let probe = |adaptive, hit, value| {
+        let mut calls = 0;
+        let observed = spin_fence(10, adaptive, || {
+            calls += 1;
+            if calls >= hit { value } else { 9 }
+        });
+        (observed, calls)
+    };
+    for on in [false, true] {
+        FENCE_MISSES.set(0);
+        let calls = (0..256).map(|_| probe(on, 65, 10).1).sum::<usize>();
+        assert_eq!(calls, if on { 19 * 64 + 237 * 8 } else { 256 * 64 });
+        assert_eq!(FENCE_MISSES.get(), 0);
+    }
+    FENCE_MISSES.set(4);
+    assert_eq!(probe(false, 64, 10), (10, 64));
+    assert_eq!(probe(true, 9, 10), (9, 8));
+    assert_eq!(probe(true, 2, u64::MAX), (u64::MAX, 2));
+    assert_eq!(FENCE_MISSES.get(), 5);
+    assert_eq!(probe(true, 8, 11), (11, 8));
+    assert_eq!(FENCE_MISSES.get(), 0);
+    assert_eq!(probe(true, 60, 10), (10, 60));
+    let requested = std::env::var("LARP_OPT_FENCE_BACKOFF").is_ok_and(|v| v.trim() == "1");
+    FENCE_MISSES.set(4);
+    assert_eq!(probe(fence_backoff(), 65, 10).1, if requested { 8 } else { 64 });
+    FENCE_MISSES.set(0);
+}
+
 extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
     let fallback = || {
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
@@ -282,16 +347,13 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         FAST_HITS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    for _ in 0..64 {
-        std::hint::spin_loop();
-        observed = value.load(Ordering::Acquire);
-        if observed == u64::MAX {
-            return fallback();
-        }
-        if fence_reached(observed, expected) {
-            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+    observed = spin_fence(expected, fence_backoff(), || value.load(Ordering::Acquire));
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
     }
     // One sample across wakes and retries, excluding spins and the original call.
     #[cfg(feature = "diagnostics")]
@@ -3491,12 +3553,11 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
 
 /// Install one eligibility detour for adaptive limits and/or diagnostics.
 /// Only diagnostics follow the other decisions. Call before the title runs.
-/// Opt-in (`LARP_ADAPTIVE_MIP_LIMITS=1`) because scaling mip job limits on
-/// every slow frame can saturate shared DirectStorage streaming on 6-core
-/// hosts and delay pedestrian/vehicle LODs and minimap radar tiles.
+/// The bounded smart policy yields to DirectStorage. The older, more
+/// aggressive policy still requires explicit LARP_ADAPTIVE_MIP_LIMITS=1.
 pub fn mip_counts(blake3_hex: &str, base: usize) {
-    let adaptive = std::env::var("LARP_ADAPTIVE_MIP_LIMITS").as_deref() == Ok("1");
-    if !adaptive && !cfg!(feature = "diagnostics") {
+    let mode = larp_gpu::frame::mip_limits::configured();
+    if mode.is_none() && !cfg!(feature = "diagnostics") {
         return;
     }
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
@@ -3535,16 +3596,17 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
     for (i, (name, f, hook)) in detours.into_iter().enumerate() {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
-            Ok(()) if i == 0 && adaptive => {
-                larp_gpu::frame::mip_limits::enable();
-                tracing::info!("hook: adaptive mip limits enabled at title+{:#x}", f.rva);
+        let placed = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) };
+        match (i, mode, placed) {
+            (0, Some(mode), Ok(())) => {
+                larp_gpu::frame::mip_limits::enable(mode);
+                tracing::info!(?mode, "hook: mip limits enabled at title+{:#x}", f.rva);
             }
-            Err(e) if i == 0 && adaptive => {
-                tracing::warn!("hook: adaptive mip limits unavailable, keeping native limits: {e}");
+            (0, Some(_), Err(e)) => {
+                tracing::warn!("hook: mip limits unavailable, keeping native limits: {e}");
             }
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
-            Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
+            (_, _, Ok(())) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
+            (_, _, Err(e)) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
         }
     }
 }

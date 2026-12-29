@@ -32,6 +32,45 @@
 .mod-warning { padding: 10px 12px; border-inline-start: 3px solid var(--warn); }
 .mod-warning summary { cursor: pointer; }
 .mod-buttons { flex-wrap: wrap; }
+.companion-panel {
+  margin-block: 16px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: linear-gradient(155deg, color-mix(in srgb, var(--panel) 94%, var(--accent)), var(--panel) 60%);
+}
+.companion-panel h2 { margin: 0 0 6px; font-size: 17px; line-height: 1.35; }
+.companion-panel .mod-head { padding: 0; }
+.companion-panel .mod-head p { color: var(--fg-muted); font-size: 13px; }
+.companion-panel .mod-buttons { justify-content: flex-start; gap: 8px; }
+.companion-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.companion-item .mod-path, .companion-dialog .mod-path { user-select: text; line-height: 1.5; }
+#canvas .companion-item .mod-row { min-height: 36px; padding: 0; font-size: 14px; border: 0; }
+.bridge-badge {
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  color: var(--ok);
+  font-size: 12px;
+  font-weight: 600;
+}
+.bridge-badge.inactive { color: var(--warn); }
+.companion-panel .btn, .mod-warning .btn { max-width: 100%; white-space: normal; height: auto; min-height: 32px; }
+@media (min-width: 761px) and (max-width: 960px) {
+  .mods-page .page-cols { grid-template-columns: minmax(0, 1fr); }
+  .mods-page .page-cols > .side-card { position: static; }
+}
+.companion-dialog label { display: flex; gap: 10px; align-items: center; margin-top: 18px; font-size: 14px; }
+.companion-dialog input { accent-color: var(--accent); }
+.companion-dialog .version-actions { flex-wrap: wrap; }
 @media (max-width: 580px) {
   .mod-head, .mod-folder { align-items: flex-start; gap: 8px; }
   .mod-row, .mod-folder { padding-inline: 6px; }

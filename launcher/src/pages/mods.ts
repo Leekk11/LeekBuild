@@ -1,5 +1,8 @@
 import { setNotice } from '../feedback'
-import { renderMods, type ModChange, type ModList } from '../mods'
+import { t } from '../i18n'
+import copy from '../locales/en'
+import { renderMods, type CompanionMod, type CompanionStatus, type ModChange, type ModList } from '../mods'
+import { esc } from '../ui'
 import { saveConfig } from '../persistence'
 import { el, isBusyProcess } from '../render'
 import { state } from '../state'
@@ -32,6 +35,7 @@ async function changeMods(action: () => Promise<unknown>): Promise<void> {
   const focusId = document.activeElement?.id
   if (state.tab === 'Mods') views.renderPane()
   try {
+    await state.configQueue
     await action()
   } catch (error) {
     setNotice(error, true)
@@ -52,6 +56,9 @@ async function setMod(change: ModChange, enabled: boolean): Promise<void> {
       catch (error) { state.config.launch.disableNativeMods = previous; throw error }
       break
     }
+    case 'companion':
+      await invoke('toggle_companion_mod', { id: change.id, autoLaunch: enabled })
+      break
     case 'file':
       await invoke('toggle_mod', { config: state.config, path: change.path, enabled })
       break
@@ -73,8 +80,69 @@ async function chooseModFolder(clear: boolean): Promise<void> {
   catch (error) { state.config.paths.modsDir = old; throw error }
 }
 
+// Windows file pickers select either files or folders. Show that choice before
+// opening the native dialog and confirm the exact launcher discovered inside.
+function companionDialog(title: string, body: string, actions: [string, string][]): Promise<{ action: string; checked: boolean }> {
+  const dialog = document.createElement('dialog')
+  dialog.className = 'save-confirm companion-dialog'
+  dialog.setAttribute('aria-labelledby', 'companion-dialog-heading')
+  dialog.innerHTML = `<h2 id="companion-dialog-heading">${esc(title)}</h2>
+    ${body}
+    <form method="dialog" class="version-actions">
+      <button class="btn sm" value="cancel" autofocus>${esc(t('Cancel'))}</button>
+      ${actions.map(([value, label], i) => `<button class="btn sm${i ? '' : ' primary'}" value="${value}">${esc(label)}</button>`).join('')}
+    </form>`
+  document.body.append(dialog)
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => {
+      dialog.remove()
+      resolve({ action: dialog.returnValue, checked: !!dialog.querySelector<HTMLInputElement>('input')?.checked })
+    }, { once: true })
+    dialog.showModal()
+  })
+}
+
+const pathLabel = (path: string) => `<bdi class="mod-path" dir="ltr">${esc(path)}</bdi>`
+const bridgeOption = (label: string, checked: boolean) =>
+  `<label><input type="checkbox"${checked ? ' checked' : ''}><span>${esc(label)}</span></label>`
+
+async function addCompanion(): Promise<void> {
+  const choice = await companionDialog(t(copy.addTool), `<p>${esc(t(copy.help))}</p>`, [
+    ['file', t(copy.selectFile)], ['folder', t('Choose Folder')],
+  ])
+  if (choice.action !== 'file' && choice.action !== 'folder') return
+  const path = await open(choice.action === 'folder' ? { directory: true, multiple: false } : {
+    multiple: false, filters: [{ name: t(copy.selectTool), extensions: ['bat', 'cmd', 'exe'] }],
+  })
+  if (typeof path !== 'string') return
+  const item = await invoke<CompanionMod>('inspect_companion_mod', { path })
+  const bridge = item.bridge_source ? bridgeOption(t(copy.installCheck), true) + pathLabel(item.bridge_source) : ''
+  const answer = await companionDialog(t(copy.confirm),
+    `<p>${esc(t(copy.trusted))}</p>${pathLabel(item.launcher_path)}${bridge}`, [['add', t(copy.add)]])
+  if (answer.action !== 'add') return
+  await invoke('add_companion_mod', { path: item.launcher_path, installBridge: answer.checked })
+  setNotice(t(copy.added, item.name))
+}
+
+async function addNative(): Promise<void> {
+  const path = await open({ multiple: false, filters: [{ name: t(copy.nativeFilter), extensions: ['dll', 'asi'] }] })
+  if (typeof path !== 'string') return
+  const file = await invoke<string>('add_native_mod', { path })
+  setNotice(path.split(/[\\/]/).pop()?.toLowerCase() === 'xinput1_4.dll' ? t(copy.renamed) : t(copy.nativeAdded, file))
+}
+
+async function removeCompanion(item: CompanionStatus): Promise<void> {
+  const bridge = item.bridgeOwned ? bridgeOption(t(copy.deleteBridge), false) : ''
+  const answer = await companionDialog(t(copy.remove, item.name),
+    `<p>${esc(t(copy.keepFiles))}</p>${pathLabel(item.launcher_path)}${bridge}`, [['remove', t('Delete')]])
+  if (answer.action !== 'remove') return
+  await invoke('remove_companion_mod', { id: item.id, removeBridge: answer.checked })
+  setNotice(t(copy.removed, item.name))
+}
+
 function renderModsPage(): string {
-  return renderMods(state.mods, state.config.paths.modsDir, state.config.launch.disableNativeMods, modsLocked())
+  const playing = state.process?.active && state.process.kind === 'play' && !state.stopping && !state.modsBusy
+  return renderMods(state.mods, state.config.paths.modsDir, state.config.launch.disableNativeMods, modsLocked(), playing)
 }
 
 function wireModKeys(): void {
@@ -99,6 +167,37 @@ const modsPage: Page = {
 
 async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   switch (name) {
+    case 'mods-add-native':
+      return changeMods(addNative)
+    case 'mods-add-companion':
+      return changeMods(addCompanion)
+    case 'mods-move':
+      return changeMods(async () => {
+        await invoke('move_root_xinput')
+        setNotice(t(copy.moved))
+      })
+    case 'mods-bridge':
+    case 'mods-folder':
+    case 'mods-launch':
+    case 'mods-remove': {
+      const id = triggerBtn?.dataset.id
+      const item = state.mods?.companions.find(entry => entry.id === id)
+      if (!item) return refreshMods()
+      if (name === 'mods-folder') {
+        await invoke('open_companion_folder', { id })
+      } else if (name === 'mods-launch') {
+        await invoke('launch_companion_mod', { id })
+        setNotice(t(copy.launchSent, item.name))
+      } else if (name === 'mods-remove') {
+        await changeMods(() => removeCompanion(item))
+      } else {
+        await changeMods(async () => {
+          await invoke('install_companion_bridge', { id })
+          setNotice(t(copy.installed))
+        })
+      }
+      break
+    }
     case 'mods-refresh':
       await refreshMods()
       break

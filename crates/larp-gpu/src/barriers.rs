@@ -2161,7 +2161,24 @@ fn adjacent_range(a: [u32; 6], b: [u32; 6]) -> Option<[u32; 6]> {
     extended.then_some(joined)
 }
 
+fn barrier_scratch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_OPT_BARRIER_SCRATCH"))
+}
+
+thread_local! {
+    // A native call can have texture transitions on both sides of a
+    // global. Take ownership until emit returns, even on a nested call.
+    static TRANSITION_SCRATCH: [std::cell::Cell<Vec<Texture>>; 2] =
+        const { [const { std::cell::Cell::new(Vec::new()) }; 2] };
+}
+
+#[cfg(test)]
 fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, [Texture]> {
+    compact_runs(textures, enabled, None)
+}
+
+fn compact_runs(textures: &[Texture], enabled: bool, side: Option<usize>) -> std::borrow::Cow<'_, [Texture]> {
     use std::borrow::Cow;
     if !enabled {
         return Cow::Borrowed(textures);
@@ -2169,7 +2186,13 @@ fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, 
     let Some(start) = textures.windows(2).position(|w| adjacent_transition(&w[0], &w[1]).is_some()) else {
         return Cow::Borrowed(textures);
     };
-    let mut runs = Vec::with_capacity(textures.len());
+    let mut runs = if let Some(side) = side {
+        let mut buffer = TRANSITION_SCRATCH.try_with(|pair| pair[side].take()).unwrap_or_default();
+        buffer.reserve(textures.len());
+        buffer
+    } else {
+        Vec::with_capacity(textures.len())
+    };
     runs.extend_from_slice(&textures[..=start]);
     for &texture in &textures[start + 1..] {
         let mut next = texture;
@@ -2181,6 +2204,16 @@ fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, 
         runs.push(next);
     }
     Cow::Owned(runs)
+}
+
+fn return_runs(run: std::borrow::Cow<'_, [Texture]>, side: usize) {
+    if let std::borrow::Cow::Owned(mut buffer) = run
+        && buffer.capacity() <= MOST_RECORDS as usize
+    {
+        // Never keep a live resource pointer past the recording callback.
+        buffer.clear();
+        let _ = TRANSITION_SCRATCH.try_with(|pair| pair[side].set(buffer));
+    }
 }
 
 /// Only compact the ranges of identical finalized tuples. The original
@@ -2198,9 +2231,16 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 fn record_ordered(globals: &[Global], textures: &[Texture], prefix: usize, emit: impl FnOnce(&[D3D12_BARRIER_GROUP])) {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = textures.len() > 1 && *RUNS.get_or_init(|| crate::enabled_by_default("LARP_TRANSITION_RUNS"));
+    record_ordered_with(globals, textures, prefix, enabled, enabled && barrier_scratch(), emit);
+}
+
+fn record_ordered_with(
+    globals: &[Global], textures: &[Texture], prefix: usize, enabled: bool, reuse: bool,
+    emit: impl FnOnce(&[D3D12_BARRIER_GROUP]),
+) {
     let (before, after) = textures.split_at(prefix);
-    let before = transition_runs(before, enabled);
-    let after = transition_runs(after, enabled);
+    let before = compact_runs(before, enabled, reuse.then_some(0));
+    let after = compact_runs(after, enabled, reuse.then_some(1));
     let texture_group = |run: &[Texture]| D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_TEXTURE,
         NumBarriers: run.len() as u32,
@@ -2226,6 +2266,10 @@ fn record_ordered(globals: &[Global], textures: &[Texture], prefix: usize, emit:
     }
     // Global and Texture have the native layouts. Both runs live through emit.
     emit(&groups[..count]);
+    if reuse {
+        return_runs(before, 0);
+        return_runs(after, 1);
+    }
 }
 
 /// Finalized barriers from one or more consecutive title calls.
@@ -3177,6 +3221,46 @@ mod tests {
         batch.textures.reserve(MOST_RECORDS as usize + 1);
         batch.clear();
         assert_eq!((batch.globals.capacity(), batch.textures.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn scratch_reuses_both_sides_without_crossing_globals_or_reentrant_calls() {
+        let pointers = || TRANSITION_SCRATCH.with(|pair| pair.each_ref().map(|slot| {
+            let buffer = slot.take();
+            assert!(buffer.is_empty());
+            assert!(buffer.capacity() >= 2);
+            let ptr = buffer.as_ptr();
+            slot.set(buffer);
+            ptr
+        }));
+        let mut previous = None;
+        for slice in 0..3 {
+            let input = [0, 1, 2, 3].map(|mip| transition(mip, slice));
+            record_ordered_with(&[FULL], &input, 2, true, true, |groups| {
+                assert_eq!(groups.len(), 3);
+                assert_eq!(groups[1].Type, D3D12_BARRIER_TYPE_GLOBAL);
+                let addresses = [0, 2].map(|index| {
+                    assert_eq!(groups[index].Type, D3D12_BARRIER_TYPE_TEXTURE);
+                    assert_eq!(groups[index].NumBarriers, 1);
+                    // SAFETY: the callback borrows the two live texture runs.
+                    unsafe { groups[index].Anonymous.pTextureBarriers.cast::<Texture>() }
+                });
+                if let Some(old) = previous {
+                    assert_eq!(addresses, old);
+                }
+                record_ordered_with(&[], &input, 0, true, true, |nested| assert_eq!(nested.len(), 1));
+                for (mip, address) in [0, 2].into_iter().zip(addresses) {
+                    // SAFETY: a nested callback cannot release the outer buffers.
+                    assert_eq!(unsafe { (*address).sub }, [mip, 2, slice, 1, 0, 1]);
+                }
+                previous = Some(addresses);
+            });
+            assert_eq!(Some(pointers()), previous);
+        }
+        let huge = vec![transition(0, 0); MOST_RECORDS as usize + 1];
+        let old = pointers();
+        return_runs(std::borrow::Cow::Owned(huge), 0);
+        assert_eq!(pointers(), old);
     }
 
     #[test]

@@ -115,7 +115,7 @@ test('a changed bundle offers the picker, and a failed save leaves the warning a
 
 test('all launcher catalogs cover the native navigation and pairing messages', async () => {
   const dir = new URL('../src/locales/', import.meta.url)
-  const files = readdirSync(dir).filter(f => f.endsWith('.ts'))
+  const files = readdirSync(dir).filter(f => f !== 'en.ts' && f.endsWith('.ts'))
   assert.equal(files.length, 13)
   const native = readFileSync(new URL('../src-tauri/src/process/runner.rs', import.meta.url), 'utf8')
   const hint = native.match(/"(The selected core executable is from an older release[^"]+)"/)[1]

@@ -1165,13 +1165,13 @@ fn take_through_kernel(src: usize, dst: *mut u8, len: usize) {
     crate::regions::read_any(src, len);
     crate::safecopy::step_read(crate::safecopy::how::FAULTED);
     let mut done = 0;
-    let ok = crate::vmcalls::timed(
+    let ok = crate::wcdemand::lazy::prepare(src, len) && crate::vmcalls::timed(
         // SAFETY: the private staging cut or mapped destination has len
         // writable bytes. The kernel validates the source.
         || unsafe { ReadProcessMemory(GetCurrentProcess(), src as _, dst.cast(), len, &mut done) },
         |_| crate::vmcalls::Vm::Read,
-    );
-    if ok == 0 || done != len {
+    ) != 0;
+    if !ok || done != len {
         // SAFETY: discard any partial output from either attempt, including
         // when the destination is uninitialized Vec spare capacity.
         unsafe { std::ptr::write_bytes(dst, 0, len) };

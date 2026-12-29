@@ -393,7 +393,7 @@ async function openRuntimeFolder(pkgId: string): Promise<void> {
 function recommendedPreset(): { console: string; texture: string } | null {
   const gb = (state.hardware?.vramBytes ?? 0) / 2 ** 30
   if (gb <= 0) return null
-  if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
+  if (gb < 7) return { console: 'series-s', texture: '1 level down' }
   if (gb < 11) return { console: 'series-s', texture: 'default' }
   return null
 }

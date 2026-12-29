@@ -716,7 +716,7 @@ function listenForClose(): void {
 }
 
 async function closeAfterSaving(): Promise<void> {
-  if (closing || updateLocksClose()) return
+  if (closing || state.modsBusy || updateLocksClose()) return
   closing = true
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
@@ -731,7 +731,7 @@ async function closeAfterSaving(): Promise<void> {
         }),
       ])
     }
-    if (updateLocksClose()) return
+    if (state.modsBusy || updateLocksClose()) return
     closeFlushFailed = false
     await invoke<boolean>('finish_close')
   } catch (error) {
@@ -751,13 +751,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     return
   }
   if (name.startsWith('profile-')) return runProfileAction(name)
+  if (name.startsWith('mods-')) return runModAction(name, triggerBtn)
   switch (name) {
-    case 'mods-refresh':
-    case 'mods-open':
-    case 'mods-clear':
-    case 'mods-browse':
-      await runModAction(name, triggerBtn)
-      break
     case 'dismiss-shader-result':
       state.shaderResult = undefined
       updateShaderDrawer()

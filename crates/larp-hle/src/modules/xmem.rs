@@ -32,6 +32,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
+use larp_gpu::wcdemand::lazy;
 
 const MIB: usize = 1 << 20;
 
@@ -222,6 +223,10 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    virtual_alloc(base, size, kind, flags, protect, lazy::enabled())
+}
+
+fn virtual_alloc(base: *mut c_void, size: usize, kind: u32, flags: u64, protect: u32, allow_lazy: bool) -> *mut c_void {
     let (asked_kind, asked_protect) = (kind, protect);
     let alignment = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
         2 * MIB
@@ -250,7 +255,8 @@ pub extern "system" fn XMemVirtualAlloc(
     // The write-combined heap is committed as the title allocates from it
     // (`larp_gpu::wcdemand`), where its allocator's entries are hooked.
     let on_demand = base.is_null() && larp_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
-    if on_demand {
+    let mut deferred = allow_lazy && base.is_null() && lazy::eligible(size, asked_kind, flags, asked_protect);
+    if on_demand || deferred {
         kind &= !MEM_COMMIT;
     }
     if placeholder {
@@ -266,6 +272,9 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
         }
+    }
+    if !base.is_null() && !lazy::before_alloc(base as usize, size, kind) {
+        return std::ptr::null_mut();
     }
     let at = match allocate_with_cushion(&LOW4G_CUSHION, base, flags, || {
         host_alloc(base, size, kind, protect, flags, alignment)
@@ -285,6 +294,30 @@ pub extern "system" fn XMemVirtualAlloc(
             return std::ptr::null_mut();
         }
     };
+    // SAFETY: fresh private reservation, not yet published to the title.
+    // The title's VirtualFree import is redirected when lazy commit is on.
+    if deferred && !unsafe { lazy::register(at as usize, size) } {
+        deferred = false;
+        // SAFETY: restore the original eager contract or fail the allocation.
+        unsafe {
+            if VirtualAlloc(at, size, MEM_COMMIT, protect).is_null() {
+                let error = GetLastError();
+                VirtualFree(at, 0, MEM_RELEASE);
+                SetLastError(error);
+                return std::ptr::null_mut();
+            }
+        }
+        kind |= MEM_COMMIT;
+    }
+    static AUDIT: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_XMEM_AUDIT").as_deref() == Ok("1"));
+    if *AUDIT && (size >= MIB || constrained) {
+        tracing::info!(
+            size, mib = size as f64 / MIB as f64, constrained,
+            kind = format_args!("{asked_kind:#x}"), flags = format_args!("{flags:#x}"),
+            protect = format_args!("{asked_protect:#x}"), host_kind = format_args!("{kind:#x}"),
+            on_demand, placeholder, deferred, "XMemVirtualAlloc: allocation"
+        );
+    }
     if constrained && flags & ADDRESS_32BIT != 0 && kind & MEM_RESERVE_PLACEHOLDER != 0 {
         tracing::info!(size, "XMemVirtualAlloc: reserved 32-bit title placeholder");
     } else if constrained {
@@ -328,6 +361,9 @@ pub extern "system" fn XMemVirtualQuery(
     out: *mut BasicInformation,
 ) -> BOOL {
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    if !out.is_null() && !lazy::prepare_write(out as usize, size_of::<BasicInformation>()) {
+        return 0;
+    }
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
@@ -335,6 +371,20 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        if info.host.State == MEM_RESERVE
+            && (process == GetCurrentProcess()
+                || windows_sys::Win32::System::Threading::GetProcessId(process)
+                    == windows_sys::Win32::System::Threading::GetCurrentProcessId())
+            && let Some((untouched, len)) = lazy::reserved_run(
+                info.host.AllocationBase as usize, info.host.BaseAddress as usize, info.host.RegionSize,
+            )
+        {
+            if untouched {
+                info.host.State = MEM_COMMIT;
+                info.host.Protect = PAGE_READWRITE;
+            }
+            info.host.RegionSize = len;
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -1775,6 +1825,84 @@ mod low4g_tests {
         let at = host_alloc(null_mut(), PAGE, MEM_RESERVE, PAGE_NOACCESS, LOW, 0).unwrap();
         assert!((at as usize) + PAGE <= 1 << 32);
         at
+    }
+
+    #[test]
+    fn lazy_xmem_allocation_and_imports_match_the_process_setting() {
+        use crate::modules::files;
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualQuery};
+        // The import registry, region tables and lazy setting live for the
+        // process. Keep the real allocation out of the shared test process.
+        if !std::env::args_os().any(|arg| arg == "--exact") {
+            for value in ["0", "1"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env("LARP_XMEM_LAZY_COMMIT", value)
+                    .output().unwrap();
+                let out = String::from_utf8_lossy(&result.stdout);
+                assert!(result.status.success() && out.contains("1 passed;"),
+                    "lazy={value}: {out}{}", String::from_utf8_lossy(&result.stderr));
+            }
+            return;
+        }
+        let enabled = lazy::enabled();
+        for dll in ["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-l1-1-0.dll"] {
+            for (name, addr) in [
+                ("VirtualAlloc", files::VirtualAlloc as *const () as usize),
+                ("VirtualProtect", files::VirtualProtect as *const () as usize),
+                ("VirtualFree", files::VirtualFree as *const () as usize),
+            ] {
+                assert_eq!(crate::registry::lookup(dll, name), enabled.then_some(addr));
+            }
+        }
+        let ptr = XMemVirtualAlloc(std::ptr::null_mut(), 64 * MIB, 0x2000_3000, 0x183, 0x22004);
+        assert!(!ptr.is_null());
+        // SAFETY: this process owns a fresh private XMem heap. Drop the
+        // entire reservation after touching a single block and one hole.
+        unsafe {
+            let native = |at| {
+                let mut info = MEMORY_BASIC_INFORMATION::default();
+                assert_ne!(VirtualQuery(at, &mut info, size_of_val(&info)), 0);
+                info.State
+            };
+            let initial = if enabled { MEM_RESERVE } else { MEM_COMMIT };
+            assert_eq!(native(ptr), initial);
+            let mut info = std::mem::MaybeUninit::<BasicInformation>::uninit();
+            assert_ne!(XMemVirtualQuery(GetCurrentProcess(), ptr, info.as_mut_ptr()), 0);
+            let info = info.assume_init();
+            assert_eq!((info.host.State, info.host.Protect, info.flags), (MEM_COMMIT, PAGE_READWRITE, GRAPHICS));
+            ptr.cast::<u32>().write_volatile(42);
+            assert_eq!(native(ptr), MEM_COMMIT);
+            assert_eq!(native(ptr.byte_add(PAGE)), initial);
+            let hole = ptr.byte_add(PAGE + 4096);
+            assert_ne!(files::VirtualFree(hole, 4096, MEM_DECOMMIT), 0);
+            assert_eq!(native(hole), MEM_RESERVE);
+            assert_eq!(XMemVirtualAlloc(hole, 4096, MEM_COMMIT, 0x183, 0x22004), hole);
+            assert_eq!(hole.cast::<u32>().read_volatile(), 0);
+            assert_eq!(ptr.cast::<u32>().read_volatile(), 42);
+            assert_eq!(native(ptr.byte_add(2 * PAGE)), initial);
+            assert_ne!(files::VirtualFree(ptr, 0, MEM_RELEASE), 0);
+            assert_eq!(lazy::reserved_run(ptr as usize, ptr as usize, PAGE), None);
+        }
+    }
+
+    #[test]
+    fn lazy_query_stops_before_a_hole_and_before_untouched_memory() {
+        let len = 3 * PAGE;
+        // SAFETY: isolated reservation and initialized query output on success.
+        unsafe {
+            let ptr = VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE);
+            let base = ptr as usize;
+            assert!(lazy::register(base, len));
+            assert_ne!(lazy::virtual_free(base + PAGE, PAGE, windows_sys::Win32::System::Memory::MEM_DECOMMIT), 0);
+            for (block, state, flags) in [(0, MEM_COMMIT, GRAPHICS), (1, MEM_RESERVE, 0), (2, MEM_COMMIT, GRAPHICS)] {
+                let mut info = std::mem::MaybeUninit::<BasicInformation>::uninit();
+                assert_ne!(XMemVirtualQuery(GetCurrentProcess(), ptr.byte_add(block * PAGE), info.as_mut_ptr()), 0);
+                let info = info.assume_init();
+                assert_eq!((info.host.State, info.host.RegionSize, info.flags), (state, PAGE, flags));
+            }
+            assert_ne!(lazy::virtual_free(base, 0, MEM_RELEASE), 0);
+        }
     }
 
     #[test]

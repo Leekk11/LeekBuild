@@ -380,6 +380,10 @@ pub(crate) fn low_ram() -> bool {
     LOW_RAM.load(Ordering::Relaxed)
 }
 
+pub(crate) fn storage_low_ram() -> bool {
+    STORAGE_LOW_RAM.load(Ordering::Relaxed)
+}
+
 // Adapted from JamesCicada's #1675. The arena and upload reserve share
 // one sample and stay lean until both commit and physical RAM recover.
 fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
@@ -390,7 +394,7 @@ fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
 // Keep dstorage's decoded zlib working set alive on 16 GiB hosts where free
 // physical RAM routinely sits around 0.8-1.5 GiB while commit is healthy;
 // only flush it under low commit or near-exhausted physical RAM.
-fn storage_ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
+pub(crate) fn storage_ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     let Some((commit, physical)) = headroom else { return previous };
     let (commit_floor, phys_floor) = if previous { (3 << 30, 768 << 20) } else { (2 << 30, 512 << 20) };
     commit < commit_floor || physical < phys_floor
@@ -472,7 +476,7 @@ pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
     let ram = ram_pressure(low_ram(), headroom);
     LOW_RAM.store(ram, Ordering::Relaxed);
-    let storage_ram = storage_ram_pressure(STORAGE_LOW_RAM.load(Ordering::Relaxed), headroom);
+    let storage_ram = storage_ram_pressure(storage_low_ram(), headroom);
     STORAGE_LOW_RAM.store(storage_ram, Ordering::Relaxed);
     if let Some(report) = ON_RAM_PRESSURE.get() {
         report(storage_ram);

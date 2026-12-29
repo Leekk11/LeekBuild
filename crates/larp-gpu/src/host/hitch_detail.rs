@@ -1,12 +1,13 @@
 //! Optional breakdown of long frames. Like HITCH_US, sample all submissions
 //! between presents. Different workers can contribute to the same interval.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
-pub(super) struct Totals {
+pub(crate) struct Totals {
+    thin: Mutex<Thin>,
     phases: [AtomicU64; 5],
     work_ns: [AtomicU64; 9],
     synchronous_us: AtomicU64,
@@ -14,6 +15,7 @@ pub(super) struct Totals {
 }
 
 pub(super) struct Sample {
+    pub thin: Thin,
     pub phases: [f64; 5],
     pub work_ms: [f64; 9],
     pub synchronous_ms: f64,
@@ -22,7 +24,18 @@ pub(super) struct Sample {
     pub largest_ms: f64,
 }
 
-pub(super) fn enabled() -> Option<&'static Totals> {
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct Thin {
+    pub wait: Duration,
+    pub title_rec: Duration,
+    pub exec: Duration,
+    pub inline: Duration,
+    pub max_list: Duration,
+    pub wall: Duration,
+    pub other: Duration,
+}
+
+pub(crate) fn enabled() -> Option<&'static Totals> {
     static DETAIL: OnceLock<Option<Totals>> = OnceLock::new();
     DETAIL.get_or_init(|| {
         (super::hitch_threshold_us() != 0
@@ -56,6 +69,18 @@ pub(super) fn timed<T>(detail: Option<&Totals>, part: Work, f: impl FnOnce() -> 
 }
 
 impl Totals {
+    // Keep each completed batch and its maximum in the same present interval.
+    pub(crate) fn thin(&self, batch: Thin) {
+        let mut t = self.thin.lock().unwrap_or_else(|e| e.into_inner());
+        t.wait += batch.wait;
+        t.title_rec += batch.title_rec;
+        t.exec += batch.exec;
+        t.inline += batch.inline;
+        t.max_list = t.max_list.max(batch.max_list);
+        t.wall += batch.wall;
+        t.other += batch.other;
+    }
+
     pub(super) fn work(&self, part: Work, elapsed: Duration) {
         self.work_ns[part as usize].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     }
@@ -104,6 +129,7 @@ impl Totals {
         let (why, &largest) = waits.iter().enumerate().max_by_key(|(_, us)| **us).unwrap();
         let reason = if largest == 0 { "none" } else { super::relay_reason(why) };
         Sample {
+            thin: std::mem::take(&mut *self.thin.lock().unwrap_or_else(|e| e.into_inner())),
             work_ms: self.work_ns.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
             phases: self.phases.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
             synchronous_ms: self.synchronous_us.swap(0, Ordering::Relaxed) as f64 / 1e3,
@@ -117,6 +143,23 @@ impl Totals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thin_sums_completed_batches_and_resets_the_max_at_present() {
+        let totals = Totals::default();
+        let ms = Duration::from_millis;
+        for n in [3, 5, 1] {
+            totals.thin(Thin {
+                wait: ms(n + 2), title_rec: ms(1), exec: ms(n + 1), inline: ms(2),
+                max_list: ms(n), wall: ms(n), other: ms(1),
+            });
+        }
+        assert_eq!(totals.take().thin, Thin {
+            wait: ms(15), title_rec: ms(3), exec: ms(12), inline: ms(6),
+            max_list: ms(5), wall: ms(9), other: ms(3),
+        });
+        assert_eq!(totals.take().thin, Thin::default());
+    }
 
     #[test]
     fn nested_work_is_separate_and_accumulates_both_heap_drains() {

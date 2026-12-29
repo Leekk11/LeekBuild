@@ -62,6 +62,12 @@ const RECORD: usize = 32;
 const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_PSO_L1", "LARP_OPT_FIXED_REPLAY", "LARP_OPT_FEED_KEEP_UPLOAD",
     "LARP_OPT_SHADOW_AVX2", "LARP_OPT_THIN_REPLAY",
+    "LARP_XMEM_LAZY_COMMIT", "LARP_XMEM_AUDIT", "LARP_OPT_LAYOUT_REUSE",
+    "LARP_OPT_VIEW_L1", "LARP_OPT_DESCRIPTOR_MEMMOVE", "LARP_OPT_BARRIER_SCRATCH",
+    "LARP_OPT_TABLE_MASK", "LARP_OPT_REFRESH_L1", "LARP_OPT_THIN_CLAIM",
+    "LARP_OPT_SNAPSHOT_PACK", "LARP_OPT_EXACT_BATCH", "LARP_OPT_CARD_INDEX", "LARP_OPT_SUBRENDER_BALANCE",
+    "LARP_OPT_FENCE_BACKOFF",
+    "LARP_OPT_SMART_MIP_STREAM", "LARP_OPT_LIVE_PSO_PRIO", "LARP_OPT_RAIN_RESTORE",
     "LARP_SNAPSHOT_SCATTER",
     "LARP_QUEUE_COALESCE",
     "LARP_CACHE_GC",
@@ -1626,12 +1632,34 @@ mod tests {
     }
 
     #[test]
+    fn v7_switches_together_preserve_warm_manifest_and_blob_settings() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let switches = ["LARP_OPT_SMART_MIP_STREAM", "LARP_OPT_LIVE_PSO_PRIO", "LARP_OPT_RAIN_RESTORE"];
+        for mask in 0..8 {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env(switches.iter().enumerate().map(|(i, &key)| {
+                (OsString::from(key), OsString::from(if mask & (1 << i) == 0 { "0" } else { "1" }))
+            })));
+            assert_eq!(changed.env, base.env);
+            assert_eq!(changed.identity(), base.identity());
+            assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
     fn streaming_controls_do_not_change_blob_or_warm_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
             "LARP_OPT_PSO_L1", "LARP_OPT_FIXED_REPLAY", "LARP_OPT_FEED_KEEP_UPLOAD",
             "LARP_OPT_SHADOW_AVX2", "LARP_OPT_THIN_REPLAY",
+            "LARP_XMEM_LAZY_COMMIT", "LARP_XMEM_AUDIT", "LARP_OPT_LAYOUT_REUSE",
+            "LARP_OPT_VIEW_L1", "LARP_OPT_DESCRIPTOR_MEMMOVE", "LARP_OPT_BARRIER_SCRATCH",
+            "LARP_OPT_TABLE_MASK", "LARP_OPT_REFRESH_L1", "LARP_OPT_THIN_CLAIM",
+            "LARP_OPT_SNAPSHOT_PACK", "LARP_OPT_EXACT_BATCH", "LARP_OPT_CARD_INDEX", "LARP_OPT_SUBRENDER_BALANCE",
+            "LARP_OPT_FENCE_BACKOFF",
+            "LARP_OPT_SMART_MIP_STREAM", "LARP_OPT_LIVE_PSO_PRIO", "LARP_OPT_RAIN_RESTORE",
             "LARP_STREAM_BURST", "LARP_DSTORAGE_PRESSURE_CACHE", "LARP_BIND_PLAN",
             "LARP_CARD_BEFORE_CACHE", "LARP_MIP_EARLY", "LARP_PSO_FIRST_BIND_LOCK",
         ] {
