@@ -182,6 +182,9 @@ std::arch::global_asm!(
     "vmovdqu [rcx + 32], ymm1",
     "vmovdqu [rcx + 64], ymm2",
     "vmovdqu [rcx + 96], ymm3",
+    // A complete 128-byte feed record has no smaller chunks to test.
+    "cmp r8d, 128",
+    "je 6f",
     "add rdx, 128",
     "add rcx, 128",
     "4:",
@@ -205,12 +208,54 @@ std::arch::global_asm!(
     // complete final vector inside the original range.
     "and r8, 31",
     "jz 6f",
+    // The heap feed (fourth Win64 argument in r9d) may target WC upload
+    // memory. Avoid re-reading and re-writing a previous vector for its
+    // final bytes. All tail loads remain inside this leaf's VEH range.
+    "test r9d, r9d",
+    "jnz 20f",
     "vmovdqu ymm0, [rdx + r8 - 32]",
     "vmovdqu [rcx + r8 - 32], ymm0",
     "6:",
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    "20:",
+    // Peel a full XMM first, leaving an exact 8/4/2/1 scalar tail.
+    "test r8b, 16",
+    "jz 21f",
+    "vmovdqu xmm0, [rdx]",
+    "vmovdqu [rcx], xmm0",
+    "test r8b, 15",
+    "jz 6b",
+    "add rdx, 16",
+    "add rcx, 16",
+    "21:",
+    "test r8b, 8",
+    "jz 22f",
+    "mov rax, [rdx]",
+    "mov [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "22:",
+    "test r8b, 4",
+    "jz 23f",
+    "mov eax, [rdx]",
+    "mov [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "23:",
+    "test r8b, 2",
+    "jz 24f",
+    "mov ax, [rdx]",
+    "mov [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "24:",
+    "test r8b, 1",
+    "jz 6b",
+    "mov al, [rdx]",
+    "mov [rcx], al",
+    "jmp 6b",
     // Alternate entry for long transfers, in the same leaf and VEH range.
     // Bias the pointers by half a block so every displacement fits in a
     // signed byte. No software prefetch, one branch per full block. Keep
@@ -266,9 +311,9 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize, scalar_tail: u32) -> u32;
     /// Requires at least one complete 256-byte block.
-    fn larp_read_in_place_avx2_compact(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn larp_read_in_place_avx2_compact(dst: *mut u8, src: *const u8, len: usize, scalar_tail: u32) -> u32;
     /// The guarded range `[at, end)` and its fault exit. The AVX2 range
     /// covers both copy loops, including the original epilogue and alignment
     /// padding before the compact entry. The fault exit lies outside it.
@@ -291,27 +336,54 @@ fn sse2_cutoff(value: Option<&str>, avx2: bool) -> usize {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
-    static CUTOFFS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
-    let (cutoff, compact) = *CUTOFFS.get_or_init(|| {
-        let cutoff = sse2_cutoff(std::env::var("LARP_SAFECOPY_SSE2_CUTOFF").ok().as_deref(), std::arch::is_x86_feature_detected!("avx2"));
-        let enabled = std::env::var_os("LARP_SAFECOPY_COMPACT").is_some_and(|v| v == "1");
-        (cutoff, if enabled { cutoff.max(512) } else { usize::MAX })
-    });
-    // SAFETY: caller guarantees a writable destination and an installed VEH.
-    // A valid copy cannot span usize::MAX bytes.
-    if len < cutoff {
-        unsafe { larp_read_in_place(dst, src, len) }
-    } else if len < compact {
-        unsafe { larp_read_in_place_avx2(dst, src, len) }
-    } else {
-        unsafe { larp_read_in_place_avx2_compact(dst, src, len) }
+#[derive(Clone, Copy)]
+struct Cutoffs {
+    normal: usize,
+    feed: usize,
+    compact: usize,
+    fast_feed: bool,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Cutoffs {
+    fn new(value: Option<&str>, avx2: bool, compact: bool, fast_feed: bool) -> Self {
+        let normal = sse2_cutoff(value, avx2);
+        // Use the existing 4 x YMM unaligned block for 128-byte feed writes
+        // too. Explicit SSE2 cutoffs, compact-copy policy and other readers
+        // keep their thresholds.
+        let feed = if fast_feed && avx2 && value.is_none() { 128 } else { normal };
+        let compact = if compact { normal.max(512) } else { usize::MAX };
+        Self { normal, feed, compact, fast_feed }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn install() {
+#[inline]
+unsafe fn read_in_place<const FEED: bool>(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    static CUTOFFS: std::sync::OnceLock<Cutoffs> = std::sync::OnceLock::new();
+    let settings = CUTOFFS.get_or_init(|| {
+        Cutoffs::new(
+            std::env::var("LARP_SAFECOPY_SSE2_CUTOFF").ok().as_deref(),
+            std::arch::is_x86_feature_detected!("avx2"),
+            std::env::var_os("LARP_SAFECOPY_COMPACT").is_some_and(|v| v == "1"),
+            crate::cpu_opts::heapfeed_fast(),
+        )
+    });
+    let cutoff = if FEED { settings.feed } else { settings.normal };
+    let scalar_tail = u32::from(FEED && settings.fast_feed);
+    // SAFETY: caller guarantees a writable destination and an installed VEH.
+    // A valid copy cannot span usize::MAX bytes.
+    if len < cutoff {
+        unsafe { larp_read_in_place(dst, src, len) }
+    } else if len < settings.compact {
+        unsafe { larp_read_in_place_avx2(dst, src, len, scalar_tail) }
+    } else {
+        unsafe { larp_read_in_place_avx2_compact(dst, src, len, scalar_tail) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn install() -> bool {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -342,12 +414,11 @@ fn install() {
             EXCEPTION_CONTINUE_SEARCH
         }
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // SAFETY: the handler reads the exception and moves only a thread that
-    // faulted on our copy instruction to that routine's failure return.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_fault));
-    });
+    // faulted on our copy instruction to that routine's failure return. A
+    // failed registration permanently selects the caller's kernel fallback.
+    *INSTALLED.get_or_init(|| unsafe { !AddVectoredExceptionHandler(1, Some(on_fault)).is_null() })
 }
 
 /// Since the last frame-rate line, reads of title memory that went through
@@ -517,12 +588,24 @@ pub(crate) fn steps_line(frames: f64) {
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    copy_with_policy::<false>(src, dst, len)
+}
+
+/// Same range and fault contract as `copy_known`, for the heap feed only.
+pub(crate) fn copy_feed(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    copy_with_policy::<true>(src, dst, len)
+}
+
+#[inline]
+fn copy_with_policy<const FEED: bool>(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        if !install() {
+            return false;
+        }
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { read_in_place(dst, src, len) == 0 }
+        unsafe { read_in_place::<FEED>(dst, src, len) == 0 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -558,7 +641,9 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        if !install() {
+            return false;
+        }
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
         // asked.
@@ -567,7 +652,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { read_in_place(dst, src, len) } == 0,
+                || unsafe { read_in_place::<false>(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -601,7 +686,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // guard page), stay mapped while `_held` is held, and any unexpected page
         // fault is caught by the VEH backstop.
         let done = crate::vmcalls::timed(
-            || unsafe { read_in_place(dst, src, len) } == 0,
+            || unsafe { read_in_place::<false>(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -631,11 +716,66 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn heap_cutoff_obeys_feature_override_and_rollback() {
+        let settings = Cutoffs::new(None, true, true, true);
+        assert_eq!((settings.normal, settings.feed, settings.compact), (256, 128, 512));
+        for (value, avx2, fast, expected) in [
+            (None, true, false, 256),
+            (None, false, true, usize::MAX),
+            (Some("0"), true, true, 64),
+            (Some("1024"), true, true, 1024),
+            (Some("1024"), false, true, usize::MAX),
+        ] {
+            let c = Cutoffs::new(value, avx2, false, fast);
+            assert_eq!((c.normal, c.feed, c.compact), (expected, expected, usize::MAX));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn heap_feed_matches_the_reference_for_every_size_and_unaligned_tails() {
+        let src: Vec<u8> = (0..4_224).map(|i| (i ^ (i >> 7) ^ (i * 51)) as u8).collect();
+        let mut dst = [0xcc; 4_224];
+        let mut expected = dst;
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        assert!(install());
+        let mut seed = 0x2538_4198u32;
+        for len in 0..=4_096 {
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let from = (seed >> 26) as usize;
+                let to = 1 + ((seed >> 16) & 63) as usize;
+                expected.fill(0xcc);
+                expected[to..to + len].copy_from_slice(&src[from..from + len]);
+                let source = src[from..].as_ptr();
+                dst.fill(0xcc);
+                assert!(copy_feed(source, dst[to..].as_mut_ptr(), len));
+                assert_eq!(dst, expected, "feed {len} {from} {to}");
+                if avx2 && len >= 64 {
+                    // Exercise the bounded scalar tail even when the process
+                    // selected the old cutoff, both AVX2 entries and the VEH.
+                    dst.fill(0xcc);
+                    let copy = if len >= 256 && seed & 1 != 0 {
+                        larp_read_in_place_avx2_compact
+                    } else {
+                        larp_read_in_place_avx2
+                    };
+                    // SAFETY: both buffers have the full interval, AVX2 is
+                    // available, and the compact entry gets a complete block.
+                    assert_eq!(unsafe { copy(dst[to..].as_mut_ptr(), source, len, 1) }, 0);
+                    assert_eq!(dst, expected, "scalar tail {len} {from} {to}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn avx2_exact_tails_across_multiple_blocks_and_short_overrides() {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        install();
+        assert!(install());
         let src: Vec<u8> = (0..2048).map(|i| (i ^ (i >> 7)) as u8).collect();
         let mut dst = [0xcc; 2048];
         for len in 64..=1536 {
@@ -644,7 +784,7 @@ mod tests {
             dst.fill(0xcc);
             // SAFETY: installed VEH, AVX2, at least 64 bytes and both
             // independent buffers have room for the complete range.
-            let result = unsafe { larp_read_in_place_avx2(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len) };
+            let result = unsafe { larp_read_in_place_avx2(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len, 0) };
             assert_eq!(result, 0);
             assert_eq!(&dst[to..to + len], &src[from..from + len]);
             assert!(dst[..to].iter().chain(&dst[to + len..]).all(|&b| b == 0xcc));
@@ -657,7 +797,7 @@ mod tests {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        install();
+        assert!(install());
         let src: Vec<u8> = (0..(128 << 10)).map(|i| (i ^ (i >> 7) ^ (i >> 14)) as u8).collect();
         std::thread::scope(|scope| {
             for worker in 0..6 {
@@ -671,7 +811,7 @@ mod tests {
                         dst.fill(0xcc);
                         // SAFETY: disjoint live ranges, len >= 256, AVX2 and VEH installed.
                         let result = unsafe {
-                            larp_read_in_place_avx2_compact(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len)
+                            larp_read_in_place_avx2_compact(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len, 0)
                         };
                         assert_eq!(result, 0);
                         assert_eq!(&dst[to..to + len], &src[from..from + len]);
@@ -692,7 +832,7 @@ mod tests {
         let src: Vec<u8> = (0..2 * PAGE).map(|i| (i ^ (i >> 8)) as u8).collect();
         let mut dst = [0xcc; PAGE + 66];
         let mut expected = dst;
-        install();
+        assert!(install());
         for len in (0..=512).chain([PAGE - 1, PAGE, PAGE + 1]) {
             for from in 0..32 {
                 for to in 0..32 {
@@ -726,15 +866,18 @@ mod tests {
             let start = base.wrapping_add(offset);
             // The last byte faults, then a copy ending exactly at the page succeeds.
             // SAFETY: the VEH is installed and dst has room even on partial failure.
-            assert_eq!(unsafe { read_in_place(dst.as_mut_ptr(), start.wrapping_add(1), len) }, 1);
+            assert_eq!(unsafe { read_in_place::<false>(dst.as_mut_ptr(), start.wrapping_add(1), len) }, 1);
             assert!(copy_known(start, dst.as_mut_ptr(), len));
+            assert_eq!(&dst[..len], &src[offset..]);
+            assert!(!copy_feed(start.wrapping_add(1), dst.as_mut_ptr(), len));
+            assert!(copy_feed(start, dst.as_mut_ptr(), len));
             assert_eq!(&dst[..len], &src[offset..]);
             if len >= 256 && std::arch::is_x86_feature_detected!("avx2") {
                 // SAFETY: same fixture. Exercise faults in both the compact
                 // body (exact blocks) and its shared tail, then recover.
                 unsafe {
-                    assert_eq!(larp_read_in_place_avx2_compact(dst.as_mut_ptr(), start.add(1), len), 1);
-                    assert_eq!(larp_read_in_place_avx2_compact(dst.as_mut_ptr(), start, len), 0);
+                    assert_eq!(larp_read_in_place_avx2_compact(dst.as_mut_ptr(), start.add(1), len, 0), 1);
+                    assert_eq!(larp_read_in_place_avx2_compact(dst.as_mut_ptr(), start, len, 0), 0);
                 }
                 assert_eq!(&dst[..len], &src[offset..]);
             }

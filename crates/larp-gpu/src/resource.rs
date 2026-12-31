@@ -1342,8 +1342,10 @@ struct Resource {
 /// lists that name it).
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    // Only committed read-only title textures may receive a priority hint.
+    // Only committed read-only title textures may receive the idle hint.
     idle_ok: bool,
+    /// Independent of the read-only texture policy. Zero for ineligible copies.
+    pub(crate) cold: crate::coldtargets::Stamp,
     drawn: std::sync::atomic::AtomicU64,
     noted: AtomicBool,
     low: AtomicBool,
@@ -1414,6 +1416,10 @@ struct Layouts {
 }
 
 impl Layouts {
+    fn unlaid(&self) -> bool {
+        self.each.is_empty() && self.all == crate::barriers::LAYOUT_UNDEFINED
+    }
+
     fn state(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
         let [mips, slices, planes] = shape;
         if sub[1] == 0 && sub[0] == u32::MAX {
@@ -1491,6 +1497,20 @@ mod layout_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_wholly_undefined_targets_can_rest() {
+        use crate::barriers::{LAYOUT_COMMON, LAYOUT_UNDEFINED};
+        let shape = [2, 2, 2];
+        let mut layouts = Layouts { all: LAYOUT_COMMON, each: Vec::new() };
+        assert!(!layouts.unlaid());
+        layouts.state(shape, WHOLE, LAYOUT_UNDEFINED);
+        assert!(layouts.unlaid());
+        layouts.state(shape, [7, 0, 0, 0, 0, 0], LAYOUT_COMMON);
+        assert!(!layouts.unlaid(), "one occupied plane of one slice prevents trimming");
+        layouts.state(shape, [7, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED);
+        assert!(layouts.unlaid());
     }
 
     #[test]
@@ -2070,6 +2090,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
         crate::texevents::object_made(this, &host);
     }
+    // Use the title flags here. The host strips UAV from depth targets
+    // with lazy twins, which must never take part in the cold policy.
+    crate::coldtargets::made(this as usize, at, committed, r.desc.flags, host.bytes, &host);
     let made: Made = (host, twin);
     let _ = r.host.made.set(made.clone());
     // Slots the title wrote with views of it while it had no host copy
@@ -2358,6 +2381,7 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             idle_ok: idle::eligible(committed, desc.Flags.0 as u32, rest),
+            cold: crate::coldtargets::Stamp::default(),
             drawn: std::sync::atomic::AtomicU64::new(0),
             noted: AtomicBool::new(false),
             low: AtomicBool::new(false),
@@ -2372,6 +2396,7 @@ impl HostTexture {
     /// list records.
     #[inline]
     pub(crate) fn note_used(&self) {
+        self.cold.touch();
         if crate::ledger::enabled() {
             crate::host::note_used(&self.used);
         }
@@ -2405,6 +2430,7 @@ impl HostTexture {
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
+        self.cold.touch();
         let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if layouts.each.is_empty() {
             vec![(crate::barriers::WHOLE, layouts.all)]
@@ -2417,7 +2443,13 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        self.cold.touch();
         layouts.state(self.shape, sub, layout);
+    }
+
+    /// The trim worker skips a concurrent submission instead of waiting for it.
+    pub(crate) fn in_no_layout(&self) -> bool {
+        self.layouts.try_lock().is_ok_and(|layouts| layouts.unlaid())
     }
 
     /// The layout of flattened subresource `subresource` after the lists
@@ -2428,6 +2460,7 @@ impl HostTexture {
         if subresource >= total {
             return None;
         }
+        self.cold.touch();
         let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if layouts.each.is_empty() {
             Some(layouts.all)
@@ -2498,6 +2531,7 @@ impl HostTexture {
     /// Its contents go up at the title's events from now on; whether they
     /// did before.
     pub(crate) fn feed(&self) -> bool {
+        self.cold.touch();
         self.fed.swap(true, std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -2644,10 +2678,12 @@ pub(crate) fn host_resource<'a>(
         if let Some((host, _)) = r.host.made.get() {
             // The resource owns this immutable OnceLock until its final release.
             // The caller already requires that same lifetime for the returned borrow.
+            host.cold.touch();
             return Some(&host.texture);
         }
     }
     let (host, _) = hosted(this, true)?;
+    host.cold.touch();
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that).
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
@@ -4505,6 +4541,58 @@ pub(crate) mod placed_unmap_tests {
         let r = new_address_resource(at, desc, 0, std::ptr::null());
         assert_eq!(register_resource(r, &RESOURCE_IIDS[0], &mut out), S_OK);
         Held(out)
+    }
+
+    #[test]
+    fn cold_alias_target_restores_normal_without_replacing_the_texture() {
+        use crate::barriers::{LAYOUT_COMMON, LAYOUT_UNDEFINED, WHOLE};
+        use crate::coldtargets::{tick, world_frame};
+
+        if crate::descriptor::stage::run_isolated_with(
+            "resource::placed_unmap_tests::cold_alias_target_restores_normal_without_replacing_the_texture",
+            |cmd| {
+                cmd.env("LARP_COLD_TARGETS", "1")
+                    .env("LARP_ALIAS_SHARE", "0")
+                    .env("LARP_COMMITTED_RT_PLACED_TEST", "0")
+                    .env("LARP_RESIDENCY_TIERS", "0");
+            },
+        ) {
+            return;
+        }
+        let backing = vec![0u8; 8 << 20];
+        let at = backing.as_ptr() as usize;
+        crate::regions::reserved(at, backing.len(), 0x2040_2000, 0x23, 0x2404, false);
+        // SAFETY: DESC is the complete ResourceDesc of a 2D RGBA8 texture.
+        let mut desc = unsafe { DESC.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        desc.width = 1024;
+        desc.height = 1024;
+        desc.flags = 1;
+        let mut out = std::ptr::null();
+        assert_eq!(create_at_address(
+            crate::device::device(), at as u64, &desc, LAYOUT_COMMON, std::ptr::null(),
+            &RESOURCE_IIDS[0], &mut out,
+        ), S_OK);
+        let owner = Held(out);
+        let copy = host_copy(owner.get()).expect("committed render target");
+        let tags = || crate::cardmem::wddm_residency_snapshot().residency_tagged;
+        let start = tags();
+        assert!(crate::draw::presented(1000));
+        for _ in 0..1800 { world_frame(); }
+        tick();
+        assert_eq!(tags(), start, "COMMON still has a layout");
+        copy.stated(WHOLE, LAYOUT_UNDEFINED);
+        tick();
+        assert_eq!(tags(), start, "a submitted barrier counts as a use");
+        for _ in 0..1800 { world_frame(); }
+        tick();
+        assert_eq!(tags(), start + 1, "one LOW hint");
+        copy.note_drawn();
+        tick();
+        assert_eq!(tags(), start + 2, "NORMAL restored on reuse");
+        for _ in 0..4000 { world_frame(); }
+        tick();
+        assert_eq!(tags(), start + 2, "quick return pinned");
+        assert!(Arc::ptr_eq(&copy, &host_copy(owner.get()).unwrap()));
     }
 
     #[test]

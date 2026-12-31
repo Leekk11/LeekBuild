@@ -23,7 +23,7 @@ pub(crate) mod shaders;
 mod sources;
 pub(crate) use crate::platform::checks::*;
 pub(crate) use shaders::{
-    audit_shader_replace, release_shader_name, resolve_shader_replace_dir,
+    audit_shader_replace, resolve_shader_replace_dir,
 };
 pub(crate) use sources::{SaveSource, find_saves};
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
@@ -356,7 +356,7 @@ fn shader_pack_issue(
                 SelectedRuntime::Unpaired(None) => (Status::Warn, format!(
                     "{pack} The selected core executable has no matching release stamp (custom/dev build). \
                      A core based on v0.8.1 or older causes horizontal shadow striping with this pack. \
-                     If shadows or lighting look wrong, restore the matching leek_build.exe or vodka.exe."
+                     If shadows or lighting look wrong, restore the matching leek_build.exe."
                 )),
             };
             return Some(Check::new("shaders", "Shader replacements", status, detail));
@@ -975,7 +975,7 @@ mod shared_tests {
         let skipped = repair(&dir, &expected, old.clone());
         assert_eq!(skipped, SidecarRepair::OtherRuntime(old));
         let note = skipped.note().unwrap();
-        assert!(note.contains("VODKA v0.6.0") && note.contains(OLD_RUNTIME), "{note}");
+        assert!(note.contains("Legacy v0.6.0") && note.contains(OLD_RUNTIME), "{note}");
         assert_eq!(listing(&dir), before);
 
         // Even a launcher paired with its runtime never writes into it.
@@ -1074,9 +1074,9 @@ mod shared_tests {
         const CURRENT: &str = "926b76cb0a93-20261215054955";
         let temp = tempfile::tempdir().unwrap();
         let selected = temp.path().join("custom.exe");
-        let sibling = temp.path().join("vodka.exe");
+        let sibling = temp.path().join("leek_build.exe");
         let stamp = |file: &Path, id: &str| {
-            fs::write(file, format!("MZ\0VODKA-BUILD-ID:{id};")).unwrap();
+            fs::write(file, format!("MZ\0LEEK-BUILD-ID:{id};")).unwrap();
         };
         let check = || compare_cores(&selected, &sibling, CURRENT);
         assert!(check().is_none());
@@ -1088,7 +1088,7 @@ mod shared_tests {
         assert!(check().unwrap().bundled.is_none());
         stamp(&sibling, OLD_RUNTIME);
         assert!(check().unwrap().bundled.is_none());
-        assert!(compare_cores(&sibling, &temp.path().join("./vodka.exe"), CURRENT).unwrap().bundled.is_none());
+        assert!(compare_cores(&sibling, &temp.path().join("./leek_build.exe"), CURRENT).unwrap().bundled.is_none());
         stamp(&sibling, CURRENT);
         let offer = check().unwrap();
         assert_eq!(offer.selected, selected);
@@ -1106,12 +1106,12 @@ mod shared_tests {
         let temp = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.paths.larp_exe = temp.path().join("selected.exe");
-        fs::write(&config.paths.larp_exe, format!("MZ\0VODKA-BUILD-ID:{OLD_RUNTIME};")).unwrap();
+        fs::write(&config.paths.larp_exe, format!("MZ\0LEEK-BUILD-ID:{OLD_RUNTIME};")).unwrap();
         assert_eq!(SelectedRuntime::selected(&config), SelectedRuntime::Unpaired(Some(OLD_RUNTIME.to_owned())));
         assert_eq!(SelectedRuntime::of(None, launcher), SelectedRuntime::Unpaired(None));
         let old = SelectedRuntime::of(Some(OLD_RUNTIME.to_owned()), launcher);
         assert_eq!(old, SelectedRuntime::Unpaired(Some(OLD_RUNTIME.to_owned())));
-        assert_eq!(old.describe(), format!("VODKA v0.6.0 (build {OLD_RUNTIME})"));
+        assert_eq!(old.describe(), format!("Legacy v0.6.0 (build {OLD_RUNTIME})"));
         let other = SelectedRuntime::of(Some("0123456789ab-20260101000000".to_owned()), launcher);
         assert_eq!(other.describe(), "build 0123456789ab-20260101000000");
     }
@@ -1210,13 +1210,13 @@ mod shared_tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let exe = temp.path().join("vodka.exe");
-        for bytes in ["MZ", "MZ\0VODKA-BUILD-ID:dev;"] {
+        for bytes in ["MZ", "MZ\0LEEK-BUILD-ID:dev;"] {
             fs::write(&exe, bytes).unwrap();
             let runtime = SelectedRuntime::of(crate::updater::installed_build_id(&exe), launcher);
             let issue = check(Some(runtime)).unwrap();
             assert_eq!(issue.status, Status::Warn);
             assert!(issue.fix.is_none());
-            for term in [launcher, "custom/dev", "v0.8.1 or older", "horizontal shadow striping", "official vodka.exe"] {
+            for term in [launcher, "custom/dev", "v0.8.1 or older", "horizontal shadow striping", "matching leek_build.exe"] {
                 assert!(issue.detail.contains(term), "{}", issue.detail);
             }
         }

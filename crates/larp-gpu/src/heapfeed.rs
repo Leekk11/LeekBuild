@@ -51,6 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1130,6 +1131,119 @@ fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 
+// The queued shards already add to plain integers while holding their own
+// locks. Batch only the shared (ranges, bytes) pairs in the other paths.
+// Rare faults, refusals and timing samples still reach the line immediately.
+// These are statistics only, never the queue, epoch or writer counters.
+struct LocalCounts<const N: usize> {
+    totals: &'static [AtomicU64; N],
+    pending: [Cell<u64>; N],
+    writes: Cell<u8>,
+}
+
+impl<const N: usize> LocalCounts<N> {
+    const fn new(totals: &'static [AtomicU64; N]) -> Self {
+        Self { totals, pending: [const { Cell::new(0) }; N], writes: Cell::new(0) }
+    }
+
+    #[inline]
+    fn add(&self, at: usize, bytes: u64) {
+        let ranges = &self.pending[at];
+        let size = &self.pending[at + 1];
+        ranges.set(ranges.get().wrapping_add(1));
+        size.set(size.get().wrapping_add(bytes));
+        let writes = self.writes.get().wrapping_add(1);
+        self.writes.set(writes);
+        if writes == 0 { // Every 256 writes, including both halves of this pair.
+            self.flush();
+        }
+    }
+
+    fn flush(&self) {
+        self.writes.set(0);
+        for (total, pending) in self.totals.iter().zip(&self.pending) {
+            let n = pending.replace(0);
+            if n != 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl<const N: usize> Drop for LocalCounts<N> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static LOCAL_COUNTS: LocalCounts<{ 2 * EVENTS + 6 }> = const { LocalCounts::new(&COUNTS) };
+}
+
+#[inline]
+fn count_write(event: Event, bytes: usize) {
+    let at = 2 * event as usize;
+    if !crate::cpu_opts::heapfeed_fast()
+        || LOCAL_COUNTS.try_with(|local| local.add(at, bytes as u64)).is_err()
+    {
+        // The immediate path also covers a late write during TLS teardown.
+        count(at, 1);
+        count(at + 1, bytes as u64);
+    }
+}
+
+#[cfg(test)]
+mod local_count_tests {
+    use super::*;
+
+    #[test]
+    fn exactly_256_writes_per_flush_and_the_residue_on_drop() {
+        static TOTALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        let values = || TOTALS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        {
+            let local = LocalCounts::new(&TOTALS);
+            for _ in 0..255 {
+                local.add(0, 3);
+            }
+            assert_eq!(values(), [0; 4]);
+            local.add(2, 17);
+            assert_eq!(values(), [255, 765, 1, 17]);
+            local.add(2, 0);
+            local.flush();
+            local.flush();
+            assert_eq!(values(), [255, 765, 2, 17]);
+            local.add(0, 9);
+        }
+        assert_eq!(values(), [256, 774, 2, 17]);
+    }
+
+    #[test]
+    fn worker_exit_preserves_partial_batches_and_wrapping_byte_totals() {
+        static TOTALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        thread_local! {
+            static LOCAL: LocalCounts<4> = const { LocalCounts::new(&TOTALS) };
+        }
+        std::thread::scope(|s| {
+            let mut workers = Vec::new();
+            for _ in 0..6 {
+                workers.push(s.spawn(|| {
+                    for _ in 0..515 {
+                        LOCAL.with(|c| c.add(0, 13));
+                    }
+                    LOCAL.with(|c| c.add(2, u64::MAX));
+                    LOCAL.with(|c| c.add(2, 7));
+                }));
+            }
+            // A scope can finish after the closures but before Windows
+            // finishes their TLS destructors. Join each native thread.
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        assert_eq!(TOTALS.each_ref().map(|n| n.load(Ordering::Relaxed)), [3090, 40170, 12, 36]);
+    }
+}
+
 /// Upload buffers made for the feed since the start: arenas, buffers of
 /// their own; and their bytes.
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -1147,7 +1261,7 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
 fn take(src: usize, dst: *mut u8, len: usize) {
-    if crate::safecopy::copy_known(src as *const u8, dst, len) {
+    if crate::safecopy::copy_feed(src as *const u8, dst, len) {
         return;
     }
     take_through_kernel(src, dst, len);
@@ -2956,8 +3070,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
                 {
                     kept += b - a;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, (b - a) as u64);
+                    count_write(event, b - a);
                     // With the check: the differing runs this covers are stated.
                     #[cfg(feature = "diagnostics")]
                     if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -3951,6 +4064,10 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
+    // Other active threads can lag by up to 255 writes until their flush.
+    if crate::cpu_opts::heapfeed_fast() {
+        let _ = LOCAL_COUNTS.try_with(LocalCounts::flush);
+    }
     let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     for shard in shards() {
         let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());

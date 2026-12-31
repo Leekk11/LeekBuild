@@ -60,6 +60,169 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // V15 engine selection, adapter probe, mod handoff and preparation.
+    "LARP_ADAPTER",
+    "LARP_CARD_BUDGET_MB",
+    "LARP_CONSOLE",
+    "LARP_CREDITS_GFX",
+    "LARP_CREDITS_OUT",
+    "LARP_CVV",
+    "LARP_DLSS_RR_PRESET",
+    "LARP_ENGINE",
+    "LARP_MODS",
+    "LARP_PC_ADAPTER_LUID",
+    "LARP_PC_RENDER_AGAIN",
+    "LARP_PC_RENDER_COMPILE",
+    "LARP_PC_RENDER_PACK",
+    "LARP_PC_RENDER_GPU_UPLOAD",
+    "LARP_PC_RENDER_HAIR",
+    "LARP_PC_RENDER_SHARED",
+    "LARP_PRELOAD_JOBS",
+    "LARP_STEADY_INDIRECT_LIGHT",
+    "LARP_STEADY_LEAVES",
+    "LARP_STREAM_BUDGET_MB",
+    "LARP_TRUEKEYS",
+    "LARP_UPLOAD_HEAPS_OPT_IN",
+    // Only the isolated Native pack translator consumes these switches.
+    // Its output is never used as a Classic shader or pipeline description.
+    "LARP_AUDIT_ADA",
+    "LARP_BITCODE_PASSES",
+    "LARP_BOUNDED_LOOPS",
+    "LARP_COMPACT_TABLES",
+    "LARP_CS_CANON_ROOT",
+    "LARP_CS_S23_SINGLE_BANK",
+    "LARP_CS_SINGLE_ROOT",
+    "LARP_D2_OPT",
+    "LARP_DEAD_CHAN_NARROW",
+    "LARP_DECAL_FINITE_MATH",
+    "LARP_DEDUP_QUAD_LANES",
+    "LARP_E3_DEMAND_SINK",
+    "LARP_E3_FMAD_CONTRACT",
+    "LARP_E3_LOAD_VEC_WIDE",
+    "LARP_E3_MESH_FOLD_DYN",
+    "LARP_E3_NATIVE_F16_EXT",
+    "LARP_E3_UNIFORM_VIEWID",
+    "LARP_EXCHANGE_GATHER",
+    "LARP_F16_EXPAND",
+    "LARP_F16_SSA",
+    "LARP_F1_FAST_SCAN",
+    "LARP_FINITE_BLOOM",
+    "LARP_FIXED_LDS_STORES",
+    "LARP_FLAT_TABLE_ULDC",
+    "LARP_FLM3",
+    "LARP_GFX10_IDIOMS",
+    "LARP_GFX_FLOW",
+    "LARP_GFX_STATIC_SAMPLER_ROOT",
+    "LARP_GFX_ULDC_S3",
+    "LARP_GUARDED_FACTS",
+    "LARP_GUARD_EXITS",
+    "LARP_HAIR_SHADOWS",
+    "LARP_HALF_LANES",
+    "LARP_HDR_VIGNETTE",
+    "LARP_LDS_PRELOAD",
+    "LARP_LDS_SCAN",
+    "LARP_LEGACY_MUL_FAST",
+    "LARP_LICM_CBUF",
+    "LARP_LMB_TUNE_PROFILES",
+    "LARP_LOAD_VEC_ALIGN",
+    "LARP_LOAD_VEC_CLAMP",
+    "LARP_LOAD_VEC_MIXED",
+    "LARP_LOAD_VEC_STALE",
+    "LARP_MESH_FOLD",
+    "LARP_MESH_GUARD_MERGE",
+    "LARP_NATIVE_F16",
+    "LARP_NV_UNIFORM_SIZE_VIEW",
+    "LARP_OPT_BISECT",
+    "LARP_OWN_LIGHT_WALKS",
+    "LARP_PASS_METADATA",
+    "LARP_PASS_STATS",
+    "LARP_PERM_SHORT",
+    "LARP_PRINT_AFTER",
+    "LARP_PROMOTED_ROW_ZERO",
+    "LARP_PROMO_CBV_ULDC",
+    "LARP_PS_UNIFORM_SKIP",
+    "LARP_RENODX",
+    "LARP_REUSE_OPT",
+    "LARP_ROAD_GRADIENTS",
+    "LARP_RR_RT_BLEND",
+    "LARP_RT_OPAQUE",
+    "LARP_SHADER_SINK_LCA",
+    "LARP_SHADER_TUNE_JSON",
+    "LARP_SITES_DERIVE",
+    "LARP_SITES_DERIVE_ALL_OUTPUTS",
+    "LARP_SITES_DERIVE_DUMP",
+    "LARP_SITES_DERIVE_DUMP_AFTER",
+    "LARP_SITES_DERIVE_WHY",
+    "LARP_SITES_LOCAL",
+    "LARP_SITES_LOCAL_ONLY",
+    "LARP_SITES_WRITE",
+    "LARP_SITES_WRITE_LISTED",
+    "LARP_SOUND_LEGACY_MULS",
+    "LARP_STORE_PROVENANCE",
+    "LARP_T253_BYPASS",
+    "LARP_TEST_CLIFF_CHILD",
+    "LARP_TEST_JSON_RULES",
+    "LARP_TEST_LDS_RACE_DIR",
+    "LARP_TEST_LOCAL_SITES",
+    "LARP_TEST_RAW_CHILD",
+    "LARP_TEST_STATIC_TUNE_MODE",
+    "LARP_TEST_WIDE_CHILD",
+    "LARP_TILED_SHADOWS",
+    "LARP_TILED_SHADOWS_OPEN",
+    "LARP_TILE_BALANCE_CLAMP",
+    "LARP_UBER_CONSTS_SPEC",
+    "LARP_UNIFORM_ANALYSIS",
+    "LARP_UNREAD_QUERY_STATE_DROP",
+    "LARP_VERIFY",
+    "LARP_VS_ROOT_PACK",
+    "LARP_W11C_DXIL_OPT",
+    "LARP_W32_CBV_REMAT",
+    "LARP_W32_PRESSURE_HOIST",
+    "LARP_W32_PRESSURE_V2",
+    "LARP_W4_BYTE_LOOP",
+    "LARP_W4_CLIFF",
+    "LARP_W4_EARLY_COUNTS",
+    "LARP_W4_TABLE_SPAN",
+    "LARP_WAVE_SCALAR_TESTS",
+    "LARP_WHOLE_PLACES",
+    "LARP_WIDEN_32_GROUPS",
+    // CPU-side reads, bookkeeping, title code and RAM budgets only.
+    "LARP_TLS_ELIDE",
+    "LARP_RT_FAST_READ",
+    "LARP_RT_LIVE_CHUNKED",
+    "LARP_BARRIERS_SORTED_RT",
+    "LARP_ALLOCATOR_POOL_OPT",
+    "LARP_HEAPFEED_FAST",
+    "LARP_DESC_SHAPE_FAST",
+    "LARP_UPLOAD_POOL_V2",
+    "LARP_FAST_TANF",
+    "LARP_PRELOAD_16G_BALANCED",
+    // V13: scheduling, residency and streaming. None affect translated programs.
+    "LARP_JOB_FUTEX",
+    "LARP_PHASE_AWARE_SPIN",
+    "LARP_SYSDEP_EXACT_WAKE",
+    "LARP_SYSDEP_LINKED_RECHECK",
+    "LARP_SYSDEP_RENDER_PARK",
+    "LARP_SMT_POLICY",
+    "LARP_DRIVER_CACHE_POLICY",
+    "LARP_DRIVER_THREADS",
+    "LARP_TEXTURES_AT_SPEED",
+    "LARP_COLD_TARGETS",
+    "LARP_SHARED_PAGES",
+    // V12 CPU detours, scheduling and transient title settings.
+    "LARP_PSO_CACHE",
+    "LARP_CAS_TO_LOCK_ADD",
+    "LARP_DIV4_PATCH",
+    "LARP_FAST_SCAN_4DA9EC0",
+    "LARP_RECOMP",
+    "LARP_RECOMP_SYNC",
+    "LARP_RECOMP_LOOKUP",
+    "LARP_RECOMP_CRITICAL",
+    "LARP_RECOMP_MPMC",
+    "LARP_RECOMP_STREAMING",
+    "LARP_SHADOW_RESET_ONCE",
+    "LARP_OPT_RECORD_PRIORITY",
+    "LARP_SOUND_THREADS",
     "LARP_OPT_RESOURCE_READ_SHARED", "LARP_OPT_RESOURCE_BORROW", "LARP_OPT_HOST_VIEW_L1",
     "LARP_OPT_REFRESH_BATCH_L1", "LARP_OPT_TOUCH_STREAM_MERGE",
     "LARP_OPT_WATCH_BATCH", "LARP_OPT_SNAPSHOT_UNION", "LARP_OPT_FLIGHT_INDEX",
@@ -1804,6 +1967,127 @@ mod tests {
                     assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
                     assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn v13_runtime_switches_preserve_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_JOB_FUTEX",
+            "LARP_PHASE_AWARE_SPIN",
+            "LARP_SYSDEP_EXACT_WAKE",
+            "LARP_SYSDEP_LINKED_RECHECK",
+            "LARP_SYSDEP_RENDER_PARK",
+            "LARP_SMT_POLICY",
+            "LARP_DRIVER_CACHE_POLICY",
+            "LARP_DRIVER_THREADS",
+            "LARP_TEXTURES_AT_SPEED",
+            "LARP_COLD_TARGETS",
+            "LARP_SHARED_PAGES",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            assert!(!affects_blobs(OsStr::new(key)));
+            for value in ["0", "1", "auto", "hybrid-auto", "keep", "disable", "soft", "fine", "game"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity(), "{key}={value}");
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
+        }
+    }
+
+    #[test]
+    fn native_controls_do_not_change_a_classic_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_ADAPTER",
+            "LARP_BITCODE_PASSES",
+            "LARP_CARD_BUDGET_MB",
+            "LARP_CONSOLE",
+            "LARP_CREDITS_GFX",
+            "LARP_CREDITS_OUT",
+            "LARP_CVV",
+            "LARP_DLSS_RR_PRESET",
+            "LARP_ENGINE",
+            "LARP_MODS",
+            "LARP_PC_ADAPTER_LUID",
+            "LARP_PC_RENDER_AGAIN",
+            "LARP_PC_RENDER_COMPILE",
+            "LARP_PC_RENDER_PACK",
+            "LARP_PC_RENDER_GPU_UPLOAD",
+            "LARP_PC_RENDER_HAIR",
+            "LARP_PC_RENDER_SHARED",
+            "LARP_PRELOAD_JOBS",
+            "LARP_SHADER_TUNE_JSON",
+            "LARP_STEADY_INDIRECT_LIGHT",
+            "LARP_STEADY_LEAVES",
+            "LARP_STREAM_BUDGET_MB",
+            "LARP_TRUEKEYS",
+            "LARP_UPLOAD_HEAPS_OPT_IN",
+            "LARP_WAVE_SCALAR_TESTS",
+        ] {
+            assert_eq!(RUNTIME_ONLY.iter().filter(|&&v| v == key).count(), 1, "{key}");
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from("native"))].into_iter()));
+                assert_eq!(base.identity(), changed.identity(), "{spelling}");
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
+        }
+        for key in ["LARP_PROMOTE_BINDINGS", "LARP_MODS_DIR", "LARP_NO_MODS", "LARP_DLSS_INT8"] {
+            assert!(affects_blobs(OsStr::new(key)), "{key}");
+        }
+    }
+
+    #[test]
+    fn cpu_frontier_switches_preserve_warm_manifest_and_blob_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let keys = ["LARP_TLS_ELIDE", "LARP_FAST_TANF"];
+        for key in keys.into_iter().chain(crate::cpu_opts::NAMES.iter().copied()) {
+            assert_eq!(RUNTIME_ONLY.iter().filter(|&&name| name == key).count(), 1, "{key}");
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
+                for value in ["0", "1", "off", "on"] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v12_cpu_switches_preserve_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_PSO_CACHE",
+            "LARP_CAS_TO_LOCK_ADD",
+            "LARP_DIV4_PATCH",
+            "LARP_FAST_SCAN_4DA9EC0",
+            "LARP_RECOMP",
+            "LARP_RECOMP_SYNC",
+            "LARP_RECOMP_LOOKUP",
+            "LARP_RECOMP_CRITICAL",
+            "LARP_RECOMP_MPMC",
+            "LARP_RECOMP_STREAMING",
+            "LARP_SHADOW_RESET_ONCE",
+            "LARP_OPT_RECORD_PRIORITY",
+            "LARP_SOUND_THREADS",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            assert!(!affects_blobs(OsStr::new(key)));
+            for value in ["0", "1", "3", "off", "40", "ab"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity(), "{key}={value}");
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
             }
         }
     }

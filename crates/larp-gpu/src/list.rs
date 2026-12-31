@@ -1869,7 +1869,7 @@ pub(super) fn copy_texture_region_snapshot(
             };
             placed
         } else {
-            let Some((buffer, staging)) = list.upload(host, bytes) else {
+            let Some((buffer, offset, staging)) = list.upload_footprint(host, bytes) else {
                 return;
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
@@ -1887,7 +1887,7 @@ pub(super) fn copy_texture_region_snapshot(
             } else {
                 list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
             }
-            (buffer, 0)
+            (buffer, offset)
         };
         from.resource = buffer.as_raw().cast_const().cast();
         from.footprint.offset = offset;
@@ -3577,6 +3577,7 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
+pub mod record_priority;
 mod thin;
 pub use thin::{
     background_phase_requested, enable_background_phase, enter_recording_task, set_stream_topology,

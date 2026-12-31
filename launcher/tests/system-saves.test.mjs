@@ -7,7 +7,7 @@ import { t } from '../src/i18n.ts'
 
 const names = ['esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
   'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
-  'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate']
+  'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate', 'renderDoctorCard', 'doctorBadgeMeta', 'isBusyProcess']
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
 const script = launcherScript(functions.map(n => n.getText().replace(/^export /, '')).join('\n'))

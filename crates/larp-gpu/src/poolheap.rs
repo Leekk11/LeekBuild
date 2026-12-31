@@ -172,6 +172,10 @@ fn let_go() -> bool {
 }
 
 impl State {
+    fn owns_slot(&self, address: usize, object: usize, placement: u64, end: usize) -> bool {
+        self.members.get(&address).is_some_and(|m| m.object == object && m.fits(placement, end))
+    }
+
     fn add_member(&mut self, address: usize, member: Member, track: bool) {
         if let Some(old) = self.members.insert(address, member)
             && track && let Some(id) = old.layout
@@ -338,6 +342,14 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     }
     let member = Member { object, placement, layout: None, end, desc, casts };
     g.get_or_insert_with(State::default).add_member(address, member, let_go());
+}
+
+/// Identify an alias target even when the host committed its copy separately.
+/// A reused address or a partially cut reservation cannot establish ownership.
+pub(crate) fn member_placement(address: usize, object: usize) -> Option<u64> {
+    let (placement, (_, end)) = crate::regions::pool_at(address)?;
+    let state = STATE.try_lock().ok()?;
+    state.as_ref()?.owns_slot(address, object, placement, end).then_some(placement)
 }
 
 /// Resource::drop calls us before descriptor::forget invalidates the views.
@@ -1772,6 +1784,19 @@ mod reset_tests {
             object, placement: 1, layout: Some(id), end: PAGE,
             desc: buffer_desc(PAGE as u64), casts: Box::default(),
         }
+    }
+
+    #[test]
+    fn cold_targets_require_the_same_owner_placement_and_full_range() {
+        let mut s = State::default();
+        s.add_member(0, member_of(1, 1), true);
+        assert!(s.owns_slot(0, 1, 1, PAGE));
+        assert!(!s.owns_slot(1, 1, 1, PAGE));
+        assert!(!s.owns_slot(0, 1, 2, PAGE));
+        assert!(!s.owns_slot(0, 1, 1, PAGE - 1));
+        s.add_member(0, member_of(2, 1), true);
+        assert!(!s.owns_slot(0, 1, 1, PAGE));
+        assert!(s.owns_slot(0, 2, 1, PAGE));
     }
 
     #[test]

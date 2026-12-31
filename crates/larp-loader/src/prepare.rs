@@ -120,7 +120,7 @@ const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
 
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
-fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
+pub(crate) fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
     const DIR64: u16 = 10;
     let mut out = Vec::new();
     let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
@@ -179,7 +179,7 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const IMAGE_BASE: u64 = 0x1_4000_0000;
@@ -196,7 +196,7 @@ mod tests {
 
     /// A synthetic PE32+ image with separate TLS and relocation sections.
     /// The callback array remains in the second section even for a bad TLS RVA.
-    fn image(tls_rva: u32, page: u32, entries: &[u16]) -> Vec<u8> {
+    pub(crate) fn image(tls_rva: u32, page: u32, entries: &[u16]) -> Vec<u8> {
         let mut b = vec![0u8; 0xA00];
         put(&mut b, 0, b"MZ");
         put(&mut b, 0x3C, &0x40u32.to_le_bytes());

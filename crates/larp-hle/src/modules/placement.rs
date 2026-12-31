@@ -59,7 +59,9 @@
 //! translated masks even when `primary` or `auto` is set.
 //! `LARP_AUDIO_MMCSS` defaults to `auto` (enabled on hosts with at least 12
 //! physical fast cores) and opts APU, DSP and time-critical title threads into
-//! Pro Audio. XMA decoders retain their separate `LARP_AUDIO_PRIORITY` policy.
+//! Pro Audio. XMA decoders retain their separate `LARP_AUDIO_PRIORITY` veto.
+//! An explicit `LARP_SOUND_THREADS` selects worker priority and title MMCSS
+//! without changing title priority requests, affinity or floating-point mode.
 //!
 //! `LARP_PRIORITY_BOOST=title` limits the title's wake-boost requests to its
 //! main thread and threads it creates. The default keeps wake boosts enabled.
@@ -622,10 +624,11 @@ fn resolve_audio_mmcss(value: Option<&str>, total_fast_physical: usize) -> bool 
 pub(crate) fn audio_mmcss() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        resolve_audio_mmcss(
+        let legacy = resolve_audio_mmcss(
             std::env::var("LARP_AUDIO_MMCSS").ok().as_deref(),
             total_fast_physical_cores(),
-        )
+        );
+        super::audio::sound_threads().mmcss(legacy)
     })
 }
 
@@ -636,12 +639,17 @@ pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: boo
     console_float_mode();
     let thread = current_thread();
     bind_audio(thread, AudioCores::get());
-    let priority = priority?;
+    let (priority, mmcss) = super::audio::sound_threads().worker(priority, mmcss);
+    if priority.is_none() && !mmcss {
+        return None;
+    }
     let high_qos = disable_thread_power_throttling(thread);
-    // SAFETY: the pseudo-handle refers to this worker.
-    let raised = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) != 0 };
+    let raised = priority.is_some_and(|level| {
+        // SAFETY: the pseudo-handle refers to this worker.
+        unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, level) != 0 }
+    });
     let guard = if mmcss { register_pro_audio() } else { None };
-    tracing::info!(role, priority, raised, high_qos, mmcss = guard.is_some(), "audio: worker scheduling");
+    tracing::info!(role, ?priority, raised, high_qos, mmcss = guard.is_some(), "audio: worker scheduling");
     guard
 }
 
@@ -999,7 +1007,9 @@ fn priority_opt_in(value: Option<&str>) -> bool {
 /// so the runner scopes the boost to the title's actual render phases.
 pub fn recording_priority_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
+    larp_gpu::list::record_priority::enabled().unwrap_or_else(|| {
+        *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
+    })
 }
 
 /// Preserve the title's priority cap and any priority change during a phase.
@@ -1420,11 +1430,23 @@ pub(crate) mod tests {
             } else {
                 "0"
             };
-            for (value, exp) in [(None, default_expected), (Some("0"), "0"), (Some("1"), "1")] {
+            for (value, sound, exp) in [
+                (None, None, default_expected),
+                (Some("0"), None, "0"),
+                (Some("1"), None, "1"),
+                (Some("1"), Some("off"), "0"),
+                (Some("0"), Some("1"), "1"),
+                (Some("1"), Some("2"), "0"),
+                (Some("1"), Some("3"), "0"),
+            ] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 child.args(["--exact", std::thread::current().name().unwrap()])
                     .env("VODKA_TEST_AUDIO_MMCSS", exp)
-                    .env_remove("LARP_AUDIO_MMCSS");
+                    .env_remove("LARP_AUDIO_MMCSS")
+                    .env_remove("LARP_SOUND_THREADS");
+                if let Some(sound) = sound {
+                    child.env("LARP_SOUND_THREADS", sound);
+                }
                 if let Some(value) = value {
                     child.env("LARP_AUDIO_MMCSS", value);
                 }

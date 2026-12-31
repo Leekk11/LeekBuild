@@ -41,13 +41,22 @@ export function renderGraphicsTop(fit: ConfigFit): string {
   const lowVramCard = (hw?.vramBytes ?? 0) > 0 && (hw?.vramBytes ?? 0) < 8.5 * 2 ** 30
   return `<div class="verdict lb-hero">
       <div class="lb-hero-grid" aria-hidden="true"></div>
-      <svg class="lb-hero-skyline" viewBox="0 0 340 120" fill="none" aria-hidden="true">
-        <path d="M12 120V68h20v52M38 120V46h24v74M68 120V28h30v92M104 120V56h22v64M132 120V16h34v104M172 120V40h28v80M206 120V24h36v96M248 120V54h26v66M280 120V36h32v84" fill="var(--accent)" fill-opacity="0.35"/>
-        <path d="M0 98 Q100 78 190 92 T340 84" stroke="var(--accent)" stroke-width="2" stroke-opacity="0.7"/>
+      <svg class="lb-hero-leek" viewBox="0 0 260 140" fill="none" aria-hidden="true">
+        <g opacity="0.9">
+          <path d="M98 118c-8 6-14 11-18 17M105 122c-6 7-10 12-12 18M94 112c-9 4-15 7-21 10" stroke="var(--fg-muted)" stroke-width="2" stroke-linecap="round" opacity="0.45"/>
+          <path d="M136 80c1-27 8-51 23-69 5 19 6 40 2 60z" fill="var(--accent)" fill-opacity="0.22" stroke="var(--accent)" stroke-opacity="0.45" stroke-width="1.4"/>
+          <path d="M148 88c24-2 48-10 70-28-20-4-42-2-62 9z" fill="var(--accent)" fill-opacity="0.18" stroke="var(--accent)" stroke-opacity="0.4" stroke-width="1.4"/>
+          <path d="M135 78c18-26 45-49 77-65-14 29-35 56-61 78z" fill="var(--accent)" fill-opacity="0.28" stroke="var(--accent)" stroke-opacity="0.65" stroke-width="1.6"/>
+          <path d="M146 82c18-22 37-42 57-60" stroke="var(--fg)" stroke-opacity="0.22" stroke-width="1.4" stroke-linecap="round"/>
+          <path d="M96 108c-7 8-2 20 10 17 11-3 28-18 47-38-5-8-11-14-19-17-16 17-30 29-38 38z" fill="var(--fg)" fill-opacity="0.14" stroke="var(--fg)" stroke-opacity="0.42" stroke-width="1.5"/>
+          <path d="M107 114c12-11 23-22 35-34" stroke="var(--fg)" stroke-opacity="0.32" stroke-width="1.5" stroke-linecap="round"/>
+          <circle cx="206" cy="112" r="24" stroke="var(--fg)" stroke-opacity="0.06" stroke-width="1.2"/>
+          <circle cx="206" cy="112" r="42" stroke="var(--accent)" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="3 5"/>
+        </g>
       </svg>
       <div class="lb-hero-inner">
         <div class="lb-hero-meta">
-          <span class="lb-hero-chip">LEEK BUILD v${esc(appVer)}</span>
+          <span class="lb-hero-chip"><svg class="lb-chip-leek" viewBox="0 0 24 24" width="13" height="13" fill="none" aria-hidden="true"><path d="M10.5 13c0-3.6.9-6.8 2.8-9.3.7 2.5.9 5.3.3 8.1z" fill="currentColor" opacity="0.72"/><path d="M11.8 14c3-.2 6.1-1.2 8.7-3.4-2.5-.6-5.2-.4-7.7 1z" fill="currentColor" opacity="0.72"/><path d="M10.2 12.8c2.2-3.4 5.5-6.3 9.4-8.4-1.8 3.7-4.3 7.2-7.4 9.9z" fill="currentColor"/><path d="M5.6 17c-.8 1-.2 2.6 1.2 2.2 1.4-.4 3.5-2.3 5.8-4.8-.6-1-1.4-1.8-2.4-2.2-1.9 2.1-3.6 3.7-4.6 4.8z" fill="var(--fg, #f3f4f0)"/></svg>LEEK BUILD v${esc(appVer)}</span>
           ${hwSpec ? `<span class="lb-hero-hw">${esc(hwSpec)}</span>` : ''}
         </div>
         <h1>${esc(verdict(fit, current && t(current.label)))}</h1>
@@ -82,8 +91,8 @@ export function showPreset(id?: string): void {
     <dl class="costs">${facts.map(([key, text]) => `<div><dt>${tx(settingCopy[key].label)}</dt><dd>${esc(text)}</dd></div>`).join('')}</dl>`
 }
 
-// Leek Build emblem, rendered coarser or finer to reflect each preset.
-const letter = 'M68 58h36v106h84v34H68V58zm62 84l58-84h-40l-34 52v32h16z'
+// Leek Build emblem (stylized leek silhouette), rendered coarser or finer to reflect each preset.
+const letter = 'M60 176c-8 10-2 26 12 22 14-4 36-24 60-50l-4-6c26-24 52-58 74-94-40 22-74 52-96 86l-4-4c-18 20-34 36-42 46zm48-40c0-36 8-68 27-93 7 25 9 53 3 81l-30 12zm14 10c30-2 62-12 89-34-25-6-53-4-79 10l-10 24z'
 
 function drawArt(): void {
   const path = new Path2D(letter)

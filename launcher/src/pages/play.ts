@@ -50,7 +50,8 @@ function updateShaderDrawer(): void {
     if (state.shaderResult) summary.textContent = state.shaderStats.summary(state.shaderResult.interrupted, t, getLanguage())
   }
   const drawer = el('shader-drawer')
-  const show = !!state.process?.active && state.process.kind === 'shaders'
+  const show = !!state.process?.active && (state.process.kind === 'shaders' ||
+    (!!state.process.nativeStage && state.process.nativeStage !== 'running'))
   if (drawer) drawer.hidden = !show
   const limitEl = el('shader-compile-limit')
   if (limitEl) {
@@ -119,7 +120,8 @@ function updateShaderDrawer(): void {
 }
 
 function isPlaying(): boolean {
-  return !!state.process?.active && state.process.kind === 'play'
+  return !!state.process?.active && state.process.kind === 'play' &&
+    (!state.process.nativeStage || state.process.nativeStage === 'running')
 }
 
 export function gameFileWarning(): string {

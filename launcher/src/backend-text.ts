@@ -3,6 +3,7 @@ import { getLanguage, t } from './i18n'
 // The native launcher sends these formatted status strings over IPC. Localize
 // known messages for display only; the diagnostic log still receives the original.
 const formattedMessages: readonly [RegExp, string][] = [
+  [/^Missing Native files: (.+)$/, 'Missing Native files: {0}'],
   [/^Leek Build could not resolve the import (\S+) \(0xC0000409\)\. See launcher\.log for details\.$/, 'Leek Build could not resolve the import {0} (0xC0000409). See launcher.log for details.'],
   [/^containers\s+scanning for shaders \(files scanned: (\d+), unique shaders: (\d+), processed: (\d+)\)$/i, '{0} files scanned · {1} shaders found · {2} processed'],
   [/^This build needs an x86-64-v3 CPU\. Unavailable features: ([A-Z0-9., ]+)\.$/, 'This build needs an x86-64-v3 CPU. Unavailable features: {0}.'],
@@ -72,11 +73,11 @@ export function backendText(source: string): string {
   const widePack = /^(?:Warning: )?shader-replace matches launcher build (\S+) \(9-bit wide-tile format\)\. The selected (?:core executable|leek_build\.exe) (.+)$/.exec(source)
   if (widePack) {
     const other = /^is (.+?)\. Mixing tile formats across releases /.exec(widePack[2])
-    if (other) return t('shader-replace uses 9-bit tiles (build {0}). The selected core is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.', widePack[1], other[1])
-    if (widePack[2].startsWith('has no matching release stamp (custom/dev build).')) return t('shader-replace uses 9-bit tiles (build {0}). This custom/dev core has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the matching core executable.', widePack[1])
+    if (other) return t('shader-replace uses 9-bit tiles (build {0}). The selected leek_build.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.', widePack[1], other[1])
+    if (widePack[2].startsWith('has no matching release stamp (custom/dev build).')) return t('shader-replace uses 9-bit tiles (build {0}). This custom/dev leek_build.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official leek_build.exe from this release.', widePack[1])
   }
   const incomplete = /^Incomplete bundled shader pack \((\d+) missing\) in (.+)\. This is the shader-replace folder next to the selected (?:core executable|leek_build\.exe): .*Missing files: (.+)$/.exec(source)
-  if (incomplete) return t('Incomplete bundled shader pack ({0} missing) in {1}. Restore the matching pack or select the core in Settings → Launcher → Folders → Leek Build core. Missing files: {2}', incomplete[1], incomplete[2], incomplete[3])
+  if (incomplete) return t('Incomplete bundled shader pack ({0} missing) in {1}. Restore the matching pack or select the new leek_build.exe in Settings → Launcher → Folders → Leek Build core. Missing files: {2}', incomplete[1], incomplete[2], incomplete[3])
   const foreign = /^Warning: found (\d+) foreign file\(s\) in shader-replace(.*?)\. Foreign shader packs .*Open System → Health → Remove foreign shaders to clean it\.$/.exec(source)
   if (foreign) return t('Warning: found {0} foreign file(s) in shader-replace{1}. Foreign shader packs can cause missing pipelines or a black 3D world. Open System → Health → Remove foreign shaders to clean it.', foreign[1], foreign[2])
   const memory = /^RAM (.+?), swap (.+?), free cache space (.+)$/.exec(source)
@@ -86,7 +87,7 @@ export function backendText(source: string): string {
   // The expected directory can contain parentheses and is only shown here.
   const missingShaders = /^Missing 'shader-replace' folder next to (?:the core executable|leek_build\.exe) \((.+)\)\..*$/.exec(source)
   if (missingShaders) {
-    return t('Missing shader-replace folder next to the core executable. Place the matching shader-replace folder beside it.') + ' (' + missingShaders[1] + ')'
+    return t('Missing shader-replace folder next to leek_build.exe. Extract the full Leek Build archive (including shader-replace) into one folder.') + ' (' + missingShaders[1] + ')'
   }
   const singleKey = /^([A-Za-z0-9_]+) accepts only one key\. Remove extra bindings before saving\.$/.exec(source)
   if (singleKey) return t('{0}: {1}', singleKey[1], t('Keep only one key for this action.'))

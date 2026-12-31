@@ -1510,10 +1510,12 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 /// Start Reflex simulation after the driver's sleep. The frame heap flip
 /// ends it before render synchronization. Tick return covers ticks with no flip.
 extern "system" fn ingame_ticking(state: usize) -> usize {
+    larp_core::thread_policy::enter_critical_tick_thread();
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::entered();
+    larp_hle::settings::shadow_reset_tick();
     larp_hle::reflex::tick_begin();
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::calling();
@@ -1533,8 +1535,10 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), then
 /// the function, which posts the item the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
+    larp_core::thread_policy::enter_critical_render_thread();
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    crate::rage_opt::begin_frame();
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     original(token)
@@ -1574,6 +1578,617 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
+        }
+    }
+}
+
+// SysDependency worker futex adapted from recompdev/tequila Classic
+// (4d901129) and larp-more-better v0.6.3, GPL-3.0-or-later.
+// ---------------------------------------------------------------------------
+
+/// `SysDependency::WakeWorkers(pool, count)` (`Job_PoolWakeWorkers`).
+const SYSDEP_WAKE: usize = 0x4DA_4240;
+/// `push r14, rsi, rdi, rbp, rbx; sub rsp, 20h; mov esi, [rcx+14h]; test rsi, rsi`.
+const SYSDEP_WAKE_ENTRY: [u8; 16] = [
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85, 0xF6,
+];
+/// The worker's sleep: `mov rcx, [rsi+18h]; call 0x1784d0` (the title's
+/// `WaitForSingleObject(event, INFINITE)` thunk), with the worker slot in `rsi`.
+const SYSDEP_WAIT: usize = 0x221_C3B9;
+const SYSDEP_WAIT_OLD: [u8; 9] = [0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+#[cfg(test)]
+const SYSDEP_WAIT_THUNK: usize = 0x17_84D0;
+/// A worker slot: 0x40 bytes, its awake word at +0x10, its event at +0x18.
+const SYSDEP_SLOT_STRIDE: usize = 0x40;
+const SYSDEP_SLOT_AWAKE: usize = 0x10;
+/// A sleeper re-checks its queues at least this often, as a lost wake's
+/// backstop (the title's own wait has none).
+const SYSDEP_WAIT_TIMEOUT_MS: u32 = 50;
+
+static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
+static SYSDEP_FUTEX_READY: AtomicBool = AtomicBool::new(false);
+
+#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const std::ffi::c_void,
+        compare_address: *const std::ffi::c_void,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressSingle(address: *const std::ffi::c_void);
+}
+
+/// The awake word of worker `i` of the slots at `slots`.
+///
+/// # Safety
+/// `slots` is a live SysDependency worker array with more than `i` slots.
+unsafe fn sysdep_awake<'a>(slots: usize, i: usize) -> &'a std::sync::atomic::AtomicU32 {
+    unsafe {
+        &*((slots + i * SYSDEP_SLOT_STRIDE + SYSDEP_SLOT_AWAKE)
+            as *const std::sync::atomic::AtomicU32)
+    }
+}
+
+/// In place of `Job_PoolWakeWorkers(pool, count)`: `WakeByAddressSingle` on
+/// the awake word of each sleeper claimed (0 -> 1) instead of `SetEvent` on
+/// its kernel event. With `LARP_SYSDEP_EXACT_WAKE` exactly `count` minus
+/// those awake are claimed (`crate::thread_policy::wake_exact`).
+extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
+    if !SYSDEP_FUTEX_READY.load(Ordering::Acquire) {
+        // SAFETY: the function as it was, stored by the detour.
+        let original: extern "system" fn(usize, i32) =
+            unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
+        original(pool, count);
+        return;
+    }
+    if pool == 0 || count <= 0 {
+        return;
+    }
+    // SAFETY: `pool` is the title's SysDependency pool: its worker array at
+    // +0, its worker count at +0x14 (what the original reads).
+    unsafe {
+        let n = ((pool + 0x14) as *const u32).read() as usize;
+        if n == 0 {
+            return;
+        }
+        let slots = (pool as *const usize).read();
+        if slots == 0 {
+            return;
+        }
+        if crate::thread_policy::exact_wake_enabled() {
+            if count == 1 {
+                // Same publication fence and first-sleeper order as wake_exact.
+                // One awake worker satisfies the request. If none is awake,
+                // a lost CAS on slot zero also means demand was covered.
+                std::sync::atomic::fence(Ordering::SeqCst);
+                for i in 0..n {
+                    if sysdep_awake(slots, i).load(Ordering::SeqCst) != 0 {
+                        return;
+                    }
+                }
+                let first = sysdep_awake(slots, 0);
+                if first
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    WakeByAddressSingle((first as *const std::sync::atomic::AtomicU32).cast());
+                }
+                return;
+            }
+            if crate::thread_policy::wake_exact(
+                n,
+                count,
+                |i| sysdep_awake(slots, i),
+                |i| {
+                    WakeByAddressSingle(
+                        (sysdep_awake(slots, i) as *const std::sync::atomic::AtomicU32).cast(),
+                    )
+                },
+            )
+            .is_some()
+            {
+                return;
+            }
+        }
+        // The opt-out and >64-worker fallback still need publication ordering.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if count > n as i32 {
+            count = n as i32;
+        }
+        for i in 0..n {
+            count -= sysdep_awake(slots, i).load(Ordering::Acquire) as i32;
+            // Awake flags are 0/1. Once covered, no later slot can
+            // increase demand. Avoid touching the remaining worker lines.
+            if count <= 0 {
+                return;
+            }
+        }
+        for i in 0..n {
+            let awake = sysdep_awake(slots, i);
+            if awake.load(Ordering::Relaxed) == 0
+                && awake
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                count -= 1;
+                if count <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// In place of the worker's `WaitForSingleObject(slot.event, INFINITE)` at
+/// `0x221C3B9` (`rcx` = the slot, from the call stub): a short spin on the
+/// awake word (`crate::thread_policy::sysdep_spin_iters`, by render phase),
+/// a last look at the linked pool, then `WaitOnAddress` on it.
+extern "system" fn sysdep_worker_wait(slot: usize) {
+    let _ = sysdep_parked(slot);
+}
+
+// Returns whether we made it as far as the OS wait.
+fn sysdep_parked(slot: usize) -> bool {
+    // SAFETY: `slot` is the waiting worker's own slot.
+    unsafe {
+        let awake = &*((slot + SYSDEP_SLOT_AWAKE) as *const std::sync::atomic::AtomicU32);
+        // A producer may already have claimed us before we reach the stub.
+        if awake.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        for _ in 0..crate::thread_policy::sysdep_spin_iters() {
+            std::hint::spin_loop();
+            if awake.load(Ordering::Acquire) != 0 {
+                return false;
+            }
+        }
+        if crate::thread_policy::linked_recheck_enabled() {
+            if crate::thread_policy::linked_job_waiting(slot) {
+                awake.store(1, Ordering::SeqCst);
+                return false;
+            }
+            // The fence and linked queue walk can overlap a wake. Avoid
+            // entering WaitOnAddress if the waker has already claimed us.
+            if awake.load(Ordering::Acquire) != 0 {
+                return false;
+            }
+        }
+        let zero: u32 = 0;
+        let _ = WaitOnAddress(
+            (awake as *const std::sync::atomic::AtomicU32).cast(),
+            (&zero as *const u32).cast(),
+            4,
+            SYSDEP_WAIT_TIMEOUT_MS,
+        );
+        // A timeout or spurious return also resumes the worker. Advertise
+        // it until the guest clears the word again at its next queue check.
+        if awake.load(Ordering::Acquire) == 0 {
+            awake.store(1, Ordering::SeqCst);
+        }
+        true
+    }
+}
+
+/// `mov rcx, rsi; jmp [rip+0]` and the wait's address: what the call at
+/// `0x221C3B9` runs in place of `mov rcx, [rsi+18h]; call 0x1784d0`.
+fn sysdep_wait_stub(wait: usize) -> Vec<u8> {
+    let mut stub = vec![0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0];
+    stub.extend((wait as u64).to_le_bytes());
+    stub
+}
+
+// Check the mapped instruction bodies after all older hooks. At 0x221C210
+// the loader rewrites the 9-byte TLS load, so the second digest starts just
+// after it and still covers the XCHG, queue checks, wait and exit branch.
+pub(crate) const SYSDEP_WAKE_BODY: (usize, usize, &str) = (
+    SYSDEP_WAKE,
+    0x4DA_42D6,
+    "5eca1f1736a86dfeeed0b1b18fa38ab1e8ced0ccd8e874014771bdbc1d02c4b2",
+);
+const SYSDEP_WORKER_CODE: usize = 0x221_C219;
+pub(crate) const SYSDEP_WAIT_BODY: (usize, usize, &str) = (
+    SYSDEP_WORKER_CODE,
+    0x221_C3EA,
+    "b8c06e457e1736765bd6f13455bb75922a9a2997e54ed3fa73c4ce31a33b4a7e",
+);
+
+fn sysdep_bytes_ok(body: &[u8], offset: usize, entry: &[u8], digest: &str) -> bool {
+    body.get(offset..)
+        .is_some_and(|tail| tail.starts_with(entry))
+        && blake3::hash(body).to_hex().as_str() == digest
+}
+
+fn sysdep_image_ok(hash: &str, base: usize, len: usize) -> bool {
+    hash.eq_ignore_ascii_case(WATCHDOG_BUILD)
+        && base != 0
+        && base.checked_add(len).is_some()
+        && len == 0xB06_D000
+}
+
+/// # Safety
+/// The image is live, mapped for the original hash and has not started.
+/// Neither hook may be changed between the preflight and the two writes.
+pub unsafe fn sysdep_futex(hash: &str, base: usize, len: usize) {
+    let enabled = std::env::var("LARP_JOB_FUTEX").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    });
+    if !enabled {
+        tracing::info!("SysDependency futex off (default; set LARP_JOB_FUTEX=1 to opt in)");
+        return;
+    }
+    if !sysdep_image_ok(hash, base, len) {
+        tracing::warn!("SysDependency futex skipped (unverified image)");
+        return;
+    }
+    for (rva, entry, (start, end, digest)) in [
+        (SYSDEP_WAKE, SYSDEP_WAKE_ENTRY.as_slice(), SYSDEP_WAKE_BODY),
+        (SYSDEP_WAIT, SYSDEP_WAIT_OLD.as_slice(), SYSDEP_WAIT_BODY),
+    ] {
+        // SAFETY: these two code ranges are bounded by the checked image.
+        let bytes = unsafe { std::slice::from_raw_parts((base + start) as *const u8, end - start) };
+        if !sysdep_bytes_ok(bytes, rva - start, entry, digest) {
+            tracing::warn!(
+                rva = format_args!("{rva:#x}"),
+                "SysDependency futex skipped (entry or body mismatch)"
+            );
+            return;
+        }
+    }
+    let spins = crate::thread_policy::configured_spins();
+    let exact_wake = crate::thread_policy::exact_wake_enabled();
+    let linked_recheck = crate::thread_policy::linked_recheck_enabled();
+    let stub = sysdep_wait_stub(sysdep_worker_wait as *const () as usize);
+    // SAFETY: checked whole instructions, Win64 ABI, no title execution.
+    // Both loader operations independently compare the displaced bytes.
+    // The wake hook forwards through its original trampoline until both
+    // writes succeed, so a failed second write keeps both kernel event paths.
+    unsafe {
+        if let Err(e) = larp_loader::detour(
+            base + SYSDEP_WAKE,
+            &SYSDEP_WAKE_ENTRY,
+            &[],
+            sysdep_wake_workers as *const () as usize,
+            &ORIG_SYSDEP_WAKE,
+        ) {
+            tracing::warn!("SysDependency futex wake detour skipped: {e}");
+            return;
+        }
+        if let Err(e) = larp_loader::call_stub(base + SYSDEP_WAIT, &SYSDEP_WAIT_OLD, &stub) {
+            tracing::warn!("SysDependency futex wait stub skipped ({e}), retaining kernel events");
+            return;
+        }
+    }
+    SYSDEP_FUTEX_READY.store(true, Ordering::Release);
+    if spins.0 != spins.1 {
+        // SAFETY: sysdep_image_ok recognized this complete, unstarted image.
+        unsafe { crate::subrender::observe_native_phases(base) };
+    }
+    tracing::info!(
+        exact_wake,
+        linked_recheck,
+        update_spins = spins.0,
+        render_spins = spins.1,
+        "SysDependency futex installed (LARP_JOB_FUTEX=1)"
+    );
+}
+
+#[cfg(test)]
+mod sysdep_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    #[ignore = "optional local retail PE, read as data only"]
+    fn retail_fixture_matches_worker_bodies_phase_and_serial_roles() {
+        let file = std::fs::read(std::env::var_os("GAMEFILE").unwrap()).unwrap();
+        assert_eq!(blake3::hash(&file).to_hex().as_str(), WATCHDOG_BUILD);
+        let pe = larp_pe::ImageInfo::parse(&file).unwrap();
+        assert!(sysdep_image_ok(WATCHDOG_BUILD, 0x10000, pe.size_of_image as usize));
+        let offset = |rva| pe.rva_to_file_offset(rva as u32).unwrap() as usize;
+        for (rva, entry, (start, end, digest)) in [
+            (SYSDEP_WAKE, SYSDEP_WAKE_ENTRY.as_slice(), SYSDEP_WAKE_BODY),
+            (SYSDEP_WAIT, SYSDEP_WAIT_OLD.as_slice(), SYSDEP_WAIT_BODY),
+        ] {
+            let body = &file[offset(start)..offset(end)];
+            assert!(sysdep_bytes_ok(body, rva - start, entry, digest));
+            let mut changed = body.to_vec();
+            for i in 0..body.len() {
+                changed[i] ^= 1;
+                assert!(!sysdep_bytes_ok(&changed, rva - start, entry, digest));
+                changed[i] ^= 1;
+            }
+        }
+        let hooks = larp_game::hooks::hooks(WATCHDOG_BUILD).unwrap();
+        let phases = hooks.subrender.unwrap().run_phases;
+        let entry = crate::subrender::RUN_PHASES_ENTRY;
+        assert_eq!(&file[offset(phases)..][..entry.len()], entry);
+        let mut prefix = file[offset(phases)..][..crate::subrender::PHASE_PREFIX].to_vec();
+        assert!(crate::subrender::phase_prefix_matches(&prefix));
+        let body = &file[offset(phases)..offset(0x43C_4131)];
+        assert_eq!(blake3::hash(body).to_hex().as_str(), "e9847840bf4cd0f8b93e0420c654b23d3e11c7ffd3a8e557f83e2aa46a9023a7");
+        let mut pushes = 0;
+        for ins in iced_x86::Decoder::with_ip(64, body, phases as u64, iced_x86::DecoderOptions::NONE) {
+            assert!(!ins.is_invalid());
+            if (ins.ip() as usize) < phases + 6 {
+                assert_eq!(ins.mnemonic(), iced_x86::Mnemonic::Push);
+                pushes += ins.len();
+            }
+            assert!(!(phases + 1..phases + 6).contains(&(ins.near_branch_target() as usize)));
+        }
+        assert_eq!(pushes, 6);
+        for i in 0..prefix.len() {
+            prefix[i] ^= 1;
+            assert!(!crate::subrender::phase_prefix_matches(&prefix));
+            prefix[i] ^= 1;
+        }
+        for f in [hooks.ingame_tick.unwrap(), hooks.post_frame_token.unwrap()] {
+            assert_eq!(&file[offset(f.rva)..][..f.entry.len()], f.entry);
+        }
+    }
+
+    #[test]
+    fn any_changed_entry_byte_body_or_truncation_refuses_installation() {
+        const SIZE: usize = 0xB06_D000;
+        assert!(sysdep_image_ok(WATCHDOG_BUILD, 0x10000, SIZE));
+        assert!(!sysdep_image_ok("unknown", 0x10000, SIZE));
+        assert!(!sysdep_image_ok(WATCHDOG_BUILD, 0, SIZE));
+        assert!(!sysdep_image_ok(WATCHDOG_BUILD, usize::MAX, SIZE));
+        assert!(!sysdep_image_ok(WATCHDOG_BUILD, 0x10000, SIZE - 1));
+        assert!(!sysdep_image_ok(WATCHDOG_BUILD, 0x10000, SIZE + 1));
+        assert!(!sysdep_image_ok(
+            WATCHDOG_BUILD,
+            0x10000,
+            SYSDEP_WAKE_BODY.1 - 1
+        ));
+        for (rva, entry, (start, end, _)) in [
+            (SYSDEP_WAKE, SYSDEP_WAKE_ENTRY.as_slice(), SYSDEP_WAKE_BODY),
+            (SYSDEP_WAIT, SYSDEP_WAIT_OLD.as_slice(), SYSDEP_WAIT_BODY),
+        ] {
+            let mut bytes = vec![0xcc; end - start];
+            let offset = rva - start;
+            bytes[offset..offset + entry.len()].copy_from_slice(entry);
+            let digest = blake3::hash(&bytes).to_hex();
+            assert!(sysdep_bytes_ok(&bytes, offset, entry, &digest));
+            for index in offset..offset + entry.len() {
+                bytes[index] ^= 1;
+                let modified = blake3::hash(&bytes).to_hex();
+                assert!(!sysdep_bytes_ok(&bytes, offset, entry, &modified));
+                bytes[index] ^= 1;
+            }
+            assert!(!sysdep_bytes_ok(&bytes[..offset], offset, entry, &digest));
+            bytes[end - start - 1] ^= 1;
+            assert!(!sysdep_bytes_ok(&bytes, offset, entry, &digest));
+        }
+    }
+
+    // Exercise the Windows address wait as well as the portable multi-worker
+    // stress test. The opposing side publishes with a relaxed store and the
+    // very same Dekker fence used by the real wake path.
+    #[test]
+    fn windows_address_wait_races_exact_wake_without_timeout() {
+        const TURNS: u32 = 4000;
+        let awake = AtomicU32::new(1);
+        let published = AtomicU32::new(0);
+        let complete = AtomicU32::new(0);
+        let timeouts = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for turn in 1..=TURNS {
+                    // A late wake for the previous batch may claim a worker
+                    // that already completed it. As in retail, always recheck
+                    // for a real job after a wake, before acknowledging work.
+                    loop {
+                        awake.swap(0, Ordering::SeqCst);
+                        if published.load(Ordering::Acquire) >= turn {
+                            break;
+                        }
+                        let zero = 0u32;
+                        while awake.load(Ordering::Acquire) == 0 {
+                            // SAFETY: both 32-bit words live throughout the wait.
+                            if unsafe {
+                                WaitOnAddress(
+                                    awake.as_ptr().cast(),
+                                    (&raw const zero).cast(),
+                                    4,
+                                    1000,
+                                )
+                            } == 0
+                            {
+                                timeouts.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                    awake.store(1, Ordering::SeqCst);
+                    complete.store(turn, Ordering::Release);
+                }
+            });
+            for turn in 1..=TURNS {
+                published.store(turn, Ordering::Relaxed);
+                let _ = crate::thread_policy::wake_exact(
+                    1,
+                    1,
+                    |_| &awake,
+                    |_| unsafe { WakeByAddressSingle(awake.as_ptr().cast()) },
+                );
+                while complete.load(Ordering::Acquire) < turn {
+                    if timeouts.load(Ordering::Relaxed) > 0 {
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        });
+        assert_eq!(timeouts.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sysdep_sites_are_the_ones_larp_more_better_verified() {
+        // The wait's call is to the title's WaitForSingleObject thunk.
+        assert_eq!(
+            SYSDEP_WAIT_OLD[..4],
+            [0x48, 0x8B, 0x4E, 0x18],
+            "mov rcx, [rsi+18h]"
+        );
+        assert_eq!(SYSDEP_WAIT_OLD[4], 0xE8);
+        let rel = i32::from_le_bytes(SYSDEP_WAIT_OLD[5..].try_into().unwrap());
+        assert_eq!(
+            (SYSDEP_WAIT as i64 + 9 + i64::from(rel)) as usize,
+            SYSDEP_WAIT_THUNK
+        );
+        // The wake's prologue reads the worker count the replacement reads.
+        assert_eq!(
+            SYSDEP_WAKE_ENTRY[10..13],
+            [0x8B, 0x71, 0x14],
+            "mov esi, [rcx+14h]"
+        );
+        // The stub: mov rcx, rsi; jmp [rip+0]; the wait's address.
+        let stub = sysdep_wait_stub(0x1122_3344_5566_7788);
+        assert_eq!(stub[..9], [0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0]);
+        assert_eq!(
+            u64::from_le_bytes(stub[9..].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(stub.len(), 17);
+    }
+
+    #[test]
+    fn futex_wake_claims_sleepers_and_wakes_them_once() {
+        #[repr(C, align(64))]
+        struct Slot {
+            pad: [u32; 4],
+            awake: AtomicU32,
+            rest: [u32; 11],
+        }
+        let slots: Vec<Slot> = [1u32, 0, 0, 1, 0]
+            .iter()
+            .map(|&a| Slot {
+                pad: [0; 4],
+                awake: AtomicU32::new(a),
+                rest: [0; 11],
+            })
+            .collect();
+        assert_eq!(std::mem::size_of::<Slot>(), SYSDEP_SLOT_STRIDE);
+        #[repr(C)]
+        struct Pool {
+            slots: usize,
+            pad: [u32; 3],
+            n: u32,
+        }
+        let pool = Pool {
+            slots: slots.as_ptr() as usize,
+            pad: [0; 3],
+            n: slots.len() as u32,
+        };
+        assert_eq!(std::mem::offset_of!(Pool, n), 0x14);
+        // If the second patch fails after the wake detour, the wrapper
+        // must still dispatch to the original event-based function.
+        static EVENT_REQUEST: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn event_wake(_pool: usize, count: i32) {
+            EVENT_REQUEST.store(count as u32, Ordering::SeqCst);
+        }
+        ORIG_SYSDEP_WAKE.store(event_wake as *const () as usize, Ordering::Release);
+        sysdep_wake_workers(&raw const pool as usize, 5);
+        assert_eq!(EVENT_REQUEST.load(Ordering::SeqCst), 5);
+        ORIG_SYSDEP_WAKE.store(0, Ordering::Release);
+        SYSDEP_FUTEX_READY.store(true, Ordering::Release);
+        // Ask for 4: two are awake, so two sleepers are claimed.
+        sysdep_wake_workers(&raw const pool as usize, 4);
+        let awake: Vec<u32> = slots
+            .iter()
+            .map(|s| s.awake.load(Ordering::SeqCst))
+            .collect();
+        assert_eq!(awake.iter().sum::<u32>(), 4, "{awake:?}");
+        // Ask for 2 with four awake: nobody more.
+        sysdep_wake_workers(&raw const pool as usize, 2);
+        assert_eq!(
+            slots
+                .iter()
+                .map(|s| s.awake.load(Ordering::SeqCst))
+                .sum::<u32>(),
+            4
+        );
+        // A single request must notice an awake worker even at the tail.
+        for slot in &slots {
+            slot.awake.store(0, Ordering::SeqCst);
+        }
+        slots[4].awake.store(1, Ordering::SeqCst);
+        sysdep_wake_workers(&raw const pool as usize, 1);
+        assert_eq!(
+            slots
+                .iter()
+                .map(|s| s.awake.load(Ordering::SeqCst))
+                .sum::<u32>(),
+            1
+        );
+        slots[4].awake.store(0, Ordering::SeqCst);
+        sysdep_wake_workers(&raw const pool as usize, 1);
+        assert_eq!(slots[0].awake.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            slots
+                .iter()
+                .map(|s| s.awake.load(Ordering::SeqCst))
+                .sum::<u32>(),
+            1
+        );
+        SYSDEP_FUTEX_READY.store(false, Ordering::Release);
+    }
+
+    mod linked_recheck {
+        use super::super::sysdep_parked;
+        use crate::thread_policy::linked_recheck_enabled;
+        use crate::thread_policy::sysdep_fake::{Pool, Worker};
+
+        fn sleeper(linked: &Pool) -> Option<(Pool, Worker)> {
+            if !linked_recheck_enabled() {
+                return None;
+            }
+            let local = Pool::new(1);
+            local.link_to(Some(linked));
+            let worker = Worker::of(Some(&local));
+            worker.set_awake(0);
+            Some((local, worker))
+        }
+
+        #[test]
+        fn a_worker_about_to_sleep_stays_awake_for_a_published_linked_job() {
+            let linked = Pool::new(1);
+            let Some((_local, worker)) = sleeper(&linked) else {
+                return;
+            };
+            linked.push(1, 0xABC);
+            assert!(!sysdep_parked(worker.at()));
+            assert_eq!(worker.awake(), 1);
+            assert_eq!(linked.pop(1), Some(0xABC));
+        }
+
+        #[test]
+        fn a_timeout_rearms_the_worker_without_consuming_an_unpublished_job() {
+            let linked = Pool::new(1);
+            let Some((_local, worker)) = sleeper(&linked) else {
+                return;
+            };
+            let _pos = linked.reserve(0);
+            // Sleeps until the backstop timeout: nobody wakes it.
+            assert!(sysdep_parked(worker.at()));
+            assert_eq!(worker.awake(), 1);
+        }
+
+        #[test]
+        fn unlinked_worker_rearms_after_timeout() {
+            let linked = Pool::new(1);
+            let Some((local, worker)) = sleeper(&linked) else {
+                return;
+            };
+            linked.push(0, 1);
+            local.link_to(None);
+            assert!(sysdep_parked(worker.at()));
+            assert_eq!(worker.awake(), 1);
         }
     }
 }

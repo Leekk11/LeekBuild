@@ -1304,7 +1304,7 @@ mod tests {
                 let texel = match (x, y) {
                     (0..3, _) => [twelve; 3],
                     (4, 1) => [sixteen; 3],
-                    (3..6, _) => [one; 3],
+                    (3..=5, _) => [one; 3], // Column 6 belongs to the empty patch.
                     (7, 1) => [0x7E00, 0xBC00, two], // not a number, -1, 2
                     (8, 1) => [0x7C00, one, 0x7BFF], // infinite, 1, 65504
                     _ => [0; 3],

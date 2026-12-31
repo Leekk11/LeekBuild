@@ -79,6 +79,8 @@ mod ds_input {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
+    /// Local engine selection. Older launcher configs always start in Classic.
+    pub engine: String,
     pub console: String,
     pub resolution: String,
     pub skip_intro: bool,
@@ -149,6 +151,7 @@ impl LaunchOptions {
     pub(crate) fn portable(&self) -> Self {
         let defaults = Self::default();
         Self {
+            engine: defaults.engine,
             mfg_unlocker: defaults.mfg_unlocker,
             nomesh: defaults.nomesh,
             ultimate_edition: defaults.ultimate_edition,
@@ -167,6 +170,7 @@ impl LaunchOptions {
     /// overwrites local paths.
     pub(crate) fn with_local_from(&self, local: &Self) -> Self {
         Self {
+            engine: local.engine.clone(),
             mfg_unlocker: local.mfg_unlocker.clone(),
             nomesh: local.nomesh,
             ultimate_edition: local.ultimate_edition,
@@ -184,6 +188,7 @@ impl LaunchOptions {
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
+            engine: "classic".into(),
             console: "series-s".into(),
             resolution: DEFAULT.into(),
             skip_intro: true,
@@ -429,6 +434,10 @@ impl Config {
             launch.game_language = "auto".into();
             dirty = true;
         }
+        if !matches!(launch.engine.as_str(), "classic" | "native") {
+            launch.engine = defaults.engine;
+            dirty = true;
+        }
         if !CONSOLES.contains(&launch.console.as_str()) {
             eprintln!(
                 "Repaired invalid launcher config ({scope}): console {:?} -> {:?}",
@@ -611,6 +620,10 @@ impl Config {
         #[cfg(target_os = "linux")]
         self.linux.overrides()?;
         let options = &self.launch;
+        ensure!(
+            matches!(options.engine.as_str(), "classic" | "native"),
+            "Choose Classic or Native."
+        );
         ensure!(
             CONSOLES.contains(&options.console.as_str()),
             "Choose a console"
@@ -834,7 +847,9 @@ fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
     for candidate in std::iter::once(path).chain(resolved) {
         if let Some(name) = candidate.file_name() {
             ensure!(
-                !name.eq_ignore_ascii_case(GAME_EXE),
+                !name.eq_ignore_ascii_case(GAME_EXE)
+                    && !name.eq_ignore_ascii_case("leek-native.exe")
+                    && !crate::native::is_generated(candidate),
                 "Check the Leek Build core in Settings → Launcher → Folders."
             );
             ensure!(
@@ -993,14 +1008,31 @@ mod tests {
     }
 
     #[test]
-    fn auto_runtimes_defaults_on_and_round_trips_without_forking_default() {
-        let mut config: Config = serde_json::from_str(r#"{"launch":{"autoMinimize":false}}"#).unwrap();
-        assert!(config.launch.auto_runtimes);
-        config.launch.auto_runtimes = false;
+    fn engine_defaults_to_classic_and_only_valid_selections_round_trip() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert_eq!(config.launch.engine, "classic");
+        config.launch.engine = "native".into();
+        config.validate().unwrap();
         let saved = serde_json::to_value(&config).unwrap();
-        assert_eq!(saved["launch"]["autoRuntimes"], false);
+        assert_eq!(saved["launch"]["engine"], "native");
+        let restored: Config = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.launch.engine, "native");
+        assert!(!config.migrate_profiles());
+        config.launch.engine = "unknown".into();
+        assert!(config.validate().is_err());
+        assert!(Config::repair_launch_options(&mut config.launch, "test"));
+        assert_eq!(config.launch.engine, "classic");
+    }
+
+    #[test]
+    fn auto_runtimes_defaults_off_and_round_trips_without_forking_default() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"autoMinimize":false}}"#).unwrap();
+        assert!(!config.launch.auto_runtimes);
+        config.launch.auto_runtimes = true;
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["launch"]["autoRuntimes"], true);
         let mut restored: Config = serde_json::from_value(saved).unwrap();
-        assert!(!restored.launch.auto_runtimes);
+        assert!(restored.launch.auto_runtimes);
         assert!(!restored.migrate_profiles());
     }
 
@@ -1176,17 +1208,17 @@ mod tests {
     #[test]
     fn release_migration_never_persists_an_unverified_replacement() {
         let dir = tempfile::tempdir().unwrap();
-        let bundled = dir.path().join("vodka.exe");
+        let bundled = dir.path().join("leek_build.exe");
         let current = "926b76cb0a93-20261215054955";
-        for name in ["missing.exe", "larp.exe"] {
+        for name in ["missing.exe", "larp.exe", "vodka.exe"] {
             let original = dir.path().join(name);
             let mut paths = Paths { larp_exe: original.clone(), ..Paths::default() };
-            for bytes in ["unstamped", "MZ\0VODKA-BUILD-ID:88d765f72692-20261211220843;"] {
+            for bytes in ["unstamped", "MZ\0VODKA-BUILD-ID:926b76cb0a93-20261215054955;", "MZ\0LEEK-BUILD-ID:88d765f72692-20261211220843;"] {
                 fs::write(&bundled, bytes).unwrap();
                 assert!(!migrate_core_for_build(&mut paths, Some(dir.path()), current));
                 assert_eq!(paths.larp_exe, original);
             }
-            fs::write(&bundled, format!("MZ\0VODKA-BUILD-ID:{current};")).unwrap();
+            fs::write(&bundled, format!("MZ\0LEEK-BUILD-ID:{current};")).unwrap();
             assert!(migrate_core_for_build(&mut paths, Some(dir.path()), current));
             assert_eq!(paths.larp_exe, bundled);
         }
@@ -1270,18 +1302,18 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_larp_exe_to_vodka_exe() {
+    fn migrates_legacy_larp_exe_to_leek_build_exe() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("larp.exe");
-        let vodka = dir.path().join("vodka.exe");
+        let leek_build = dir.path().join("leek_build.exe");
         fs::write(&legacy, b"old").unwrap();
-        fs::write(&vodka, format!("MZ\0LEEK-BUILD-ID:{};", env!("LEEK_BUILD_ID"))).unwrap();
+        fs::write(&leek_build, format!("MZ\0LEEK-BUILD-ID:{};", env!("LEEK_BUILD_ID"))).unwrap();
         let mut paths = Paths {
             larp_exe: legacy,
             ..Paths::default()
         };
         assert!(migrate_core_exe(&mut paths, None));
-        assert_eq!(paths.larp_exe, vodka);
+        assert_eq!(paths.larp_exe, leek_build);
     }
 
     #[test]

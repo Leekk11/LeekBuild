@@ -1,5 +1,8 @@
 //! Trims cold NVIDIA DXCache mappings from the Windows working set.
 
+mod implicit;
+pub(crate) use implicit::configure;
+
 use std::sync::{Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,7 +19,7 @@ const LARGE_VIEW: usize = 1 << 30;
 static PRESSURE_CHECK: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn pressure_check_pending() -> bool {
-    PRESSURE_CHECK.load(Ordering::Relaxed)
+    last_mapped_mb() != 0 && PRESSURE_CHECK.load(Ordering::Relaxed)
 }
 
 // Only native NVIDIA automatic/pressure schedules publish a worker. A warm
@@ -53,7 +56,7 @@ pub(crate) fn last_mapped_mb() -> u64 {
 /// The driver can fault a previously trimmed mapping back in before a
 /// compile returns. Request a pass even without a completion notification.
 pub(crate) fn long_wait() {
-    if let Some(worker) = WORKER.get()
+    if last_mapped_mb() != 0 && let Some(worker) = WORKER.get()
         && request_retrim(crate::pipeline::recovering_preloads())
     {
         worker.unpark();
@@ -64,7 +67,7 @@ pub(crate) fn long_wait() {
 /// polled samples. Called with the pipeline queue locked, so it only leaves a
 /// note and wakes the worker.
 pub(crate) fn pressure_now() {
-    if let Some(worker) = WORKER.get() {
+    if last_mapped_mb() != 0 && let Some(worker) = WORKER.get() {
         request_critical(&CRITICAL, &PENDING);
         worker.unpark();
     }
@@ -79,7 +82,7 @@ fn request_critical(critical: &AtomicBool, pending: &AtomicBool) {
 
 /// Whether a pass that can return RAM is pending or running.
 pub(crate) fn reclaiming() -> bool {
-    adaptive() && (PENDING.load(Ordering::Relaxed) || RUNNING.load(Ordering::Relaxed))
+    last_mapped_mb() != 0 && adaptive() && (PENDING.load(Ordering::Relaxed) || RUNNING.load(Ordering::Relaxed))
 }
 
 fn request_retrim(preloading: bool) -> bool {
@@ -124,7 +127,7 @@ fn try_request_pressure_retrim(
 /// Wakes the idle DXCache trimmer after startup when physical RAM drops
 /// under [`LOW_RAM_RETRIM_BYTES`], rate-limited to once per cooldown.
 pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) {
-    if let Some(worker) = WORKER.get()
+    if last_mapped_mb() != 0 && let Some(worker) = WORKER.get()
         && try_request_pressure_retrim(
             crate::pipeline::recovering_preloads(),
             headroom,
@@ -155,10 +158,20 @@ fn request_check(pending: &AtomicBool, preloading: bool) -> bool {
     !preloading && !pending.swap(true, Ordering::Relaxed)
 }
 
+// Empty DXCache is common on a warm run. Discover a late mapping on the
+// first miss (even in preload), then at most once a minute on new misses.
+fn discovery_due(now: u64, next: &AtomicU64) -> bool {
+    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
+        (now >= at).then(|| now.saturating_add(60_000))
+    }).is_ok()
+}
+
 pub(crate) fn uncached_pipeline_created() {
-    if let Some(worker) = WORKER.get()
-        && request_check(&PENDING, crate::pipeline::recovering_preloads())
-    {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let Some(worker) = WORKER.get() else { return };
+    let mapped = last_mapped_mb() != 0;
+    if (mapped || discovery_due(crate::host::now_ms(), &NEXT))
+        && request_check(&PENDING, mapped && crate::pipeline::recovering_preloads()) {
         worker.unpark();
     }
 }
@@ -454,6 +467,9 @@ fn cache_prefix(nt: &str) -> Option<String> {
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        if implicit::disabled() {
+            return;
+        }
         let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
         let Some(schedule) = Schedule::parse(value.as_deref()) else {
             return;
@@ -605,6 +621,11 @@ fn trim_views(
 /// An internal, never dispatched PSO. Its literal changes on every launch
 /// and survives optimization because the shader writes it to the UAV.
 fn compile_probe() -> windows::core::Result<()> {
+    let device = &crate::host::host().ok_or_else(windows::core::Error::empty)?.device;
+    compile_on(device)
+}
+
+fn compile_on(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> windows::core::Result<()> {
     use crate::host;
     use std::mem::ManuallyDrop;
     use windows::Win32::Graphics::Direct3D12::{
@@ -613,8 +634,7 @@ fn compile_probe() -> windows::core::Result<()> {
     };
     use windows::core::s;
 
-    let device = &host::host().ok_or_else(windows::core::Error::empty)?.device;
-    let literal = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u32;
+    let literal = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos() as u32;
     let source = format!(
         "RWByteAddressBuffer u : register(u0); [numthreads(1,1,1)] void main() {{ u.Store(0, {literal}u); }}"
     );
@@ -840,6 +860,11 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
     // Returns whether it trimmed anything.
     let inspect = |look: Option<u32>, early: bool| {
+        // Empty scheduled looks used to walk the entire address space. A
+        // later uncached PSO can open DXCache and requests its own check.
+        if trim && look.is_some() && last_mapped_mb() == 0 {
+            return false;
+        }
         let pass = Pass::begin(bulk_building());
         let take_out = |view: &CacheView| take_out(view, || pass.follow(bulk_building()));
         let t0 = Instant::now();
@@ -961,7 +986,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         };
         let early = if adaptive {
             wait_for_pressure(every, step, &mut sleep, || {
-                if !crate::pipeline::recovering_preloads() {
+                if last_mapped_mb() == 0 || !crate::pipeline::recovering_preloads() {
                     return false;
                 }
                 if trial {
@@ -981,7 +1006,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             tracing::info!(look, "driver shader cache: advancing check under sustained startup RAM pressure");
         }
         let trimmed = inspect(Some(look), early);
-        bursts.looked(Instant::now(), trimmed, early, &CRITICAL, &PENDING);
+        bursts.looked(Instant::now(), trimmed, early && last_mapped_mb() != 0, &CRITICAL, &PENDING);
         adaptive &= schedule.keep_waiting(look, early);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
     }
@@ -1178,7 +1203,7 @@ fn find() -> Vec<CacheView> {
         }
         at = end;
         steps = steps.wrapping_add(1);
-        if steps.is_multiple_of(128) {
+        if steps.is_multiple_of(128) && last_mapped_mb() != 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -1632,6 +1657,16 @@ mod tests {
         let next = first + BurstTimer::COOLDOWN;
         assert_eq!(timer.delay(next, PENDING.swap(false, Ordering::Acquire)), Some(Duration::ZERO));
         trim_views(&mut done, &[], take_retrim(None), |_| panic!("ordinary pass"));
+    }
+
+    #[test]
+    fn empty_cache_discovery_is_bounded_even_during_an_uncached_burst() {
+        let next = AtomicU64::new(0);
+        assert!(discovery_due(0, &next));
+        assert!(!discovery_due(0, &next));
+        assert!(!discovery_due(59_999, &next));
+        assert!(discovery_due(60_000, &next));
+        assert!(!discovery_due(60_001, &next));
     }
 
     #[test]

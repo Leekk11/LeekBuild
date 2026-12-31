@@ -85,6 +85,9 @@ use std::sync::atomic::{
     Ordering::SeqCst,
 };
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::thread::LocalKey;
+
+use super::LocalCounts;
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
 /// size from address 0.
@@ -229,12 +232,6 @@ impl Lane {
         let entered = Writing(writing);
         (epoch.load(SeqCst) == now).then_some(entered)
     }
-
-    fn count(&self, verdict: Verdict, bytes: usize) {
-        let at = 2 * verdict as usize;
-        self.counts[at].fetch_add(1, Relaxed);
-        self.counts[at + 1].fetch_add(bytes as u64, Relaxed);
-    }
 }
 
 /// A writer in its epoch. Its bytes are drained to the card before it leaves.
@@ -263,6 +260,9 @@ struct Marks {
     /// Moved on by each cut ([`Marks::cut`]).
     epoch: AtomicU64,
     lanes: [Lane; super::SHARDS_MADE],
+    // Only the process heap may batch to the process meter. A temporary
+    // heap keeps its own counts and cannot be referenced after destruction.
+    local_counts: Option<&'static LocalKey<LocalCounts<6>>>,
 }
 
 /// The widest gap between two queued writes that a copy may bridge with
@@ -281,6 +281,7 @@ impl Marks {
             stripes: (0..heap_len.div_ceil(SPAN)).map(stripe).collect(),
             map,
             epoch: AtomicU64::new(0),
+            local_counts: None,
             lanes: std::array::from_fn(|_| Lane {
                 writing: [const { AtomicUsize::new(0) }; 2],
                 counts: [const { AtomicU64::new(0) }; 6],
@@ -378,7 +379,7 @@ impl Marks {
         } else {
             self.check(from, to, finished(), cut)
         };
-        lane.count(verdict, to - from);
+        count(self.local_counts, &lane.counts, verdict, to - from);
         if verdict == Verdict::InPlace {
             self.wrote(from, to, cut);
             return write((self.map + from) as *mut u8);
@@ -430,6 +431,25 @@ static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// mark (copy pending, submission in flight) and bytes; since the last line.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+thread_local! {
+    static LOCAL_COUNTS: LocalCounts<6> = const { LocalCounts::new(&COUNTS) };
+}
+
+#[inline]
+fn count(
+    local: Option<&'static LocalKey<LocalCounts<6>>>,
+    immediate: &[AtomicU64; 6],
+    verdict: Verdict,
+    bytes: usize,
+) {
+    let at = 2 * verdict as usize;
+    if let Some(local) = local && local.try_with(|c| c.add(at, bytes as u64)).is_ok() {
+        return;
+    }
+    immediate[at].fetch_add(1, Relaxed);
+    immediate[at + 1].fetch_add(bytes as u64, Relaxed);
+}
+
 /// Whether writes in place are in use (the heap is in card memory the CPU
 /// maps and was filled): one load.
 pub(super) fn in_use() -> bool {
@@ -441,7 +461,8 @@ pub(super) fn in_use() -> bool {
 /// written through the mapping instead, with no copy in flight, and the next
 /// submission is the first to see them. Under the feed's lock.
 pub(super) fn start(heap_len: usize, map: usize, filled: bool) {
-    let marks = Marks::new(heap_len, map);
+    let mut marks = Marks::new(heap_len, map);
+    marks.local_counts = crate::cpu_opts::heapfeed_fast().then_some(&LOCAL_COUNTS);
     if filled {
         marks.sent(std::iter::once((0, heap_len as u64)), 0, 0);
         marks.wrote(0, heap_len, CUT.load(Relaxed));
@@ -487,22 +508,12 @@ pub(super) fn may(from: usize, to: usize) -> bool {
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
     if post_cut() {
-        COUNTS[4].fetch_add(1, Relaxed);
-        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+        count(m.local_counts, &COUNTS, Verdict::InFlight, to - from);
         return false;
     }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
-    let bytes = (to - from) as u64;
-    match verdict {
-        Verdict::InPlace => {}
-        Verdict::CopyPending => {
-            COUNTS[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(bytes, Relaxed);
-        }
-        Verdict::InFlight => {
-            COUNTS[4].fetch_add(1, Relaxed);
-            COUNTS[5].fetch_add(bytes, Relaxed);
-        }
+    if verdict != Verdict::InPlace {
+        count(m.local_counts, &COUNTS, verdict, to - from);
     }
     verdict == Verdict::InPlace
 }
@@ -510,9 +521,8 @@ pub(super) fn may(from: usize, to: usize) -> bool {
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
 /// feed's lock.
 pub(super) fn wrote(from: usize, to: usize) {
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add((to - from) as u64, Relaxed);
     if let Some(m) = MARKS.get() {
+        count(m.local_counts, &COUNTS, Verdict::InPlace, to - from);
         m.wrote(from, to, CUT.load(Relaxed));
     }
 }
@@ -639,8 +649,11 @@ pub(super) fn wait_written(epoch: u64) {
 
 /// The meter's line (`heapfeed::line`), when in use.
 pub(super) fn line(frames: f64) {
-    let mut c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let Some(marks) = MARKS.get() else { return };
+    if let Some(local) = marks.local_counts {
+        let _ = local.try_with(LocalCounts::flush);
+    }
+    let mut c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     for lane in &marks.lanes {
         for (sum, n) in c.iter_mut().zip(&lane.counts) {
             *sum += n.swap(0, Relaxed);
@@ -858,6 +871,35 @@ mod sharded_tests {
         for value in ["0", " 0 ", "off", "OFF", "false", "no"] {
             assert!(!sharded_setting(Some(value)), "{value}");
         }
+    }
+
+    #[test]
+    fn direct_batches_match_immediate_verdicts_including_partial_worker_batches() {
+        static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        thread_local! {
+            static BATCH: super::LocalCounts<6> = const { super::LocalCounts::new(&TOTALS) };
+        }
+        let original = [const { AtomicU64::new(0) }; 6];
+        let fallback = [const { AtomicU64::new(0) }; 6];
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for worker in 0..6 {
+                let (original, fallback) = (&original, &fallback);
+                workers.push(scope.spawn(move || {
+                    for step in 0..1_031 {
+                        let v = [Verdict::InPlace, Verdict::CopyPending, Verdict::InFlight][(step + worker) % 3];
+                        super::count(None, original, v, 19 * step + worker);
+                        super::count(Some(&BATCH), fallback, v, 19 * step + worker);
+                    }
+                }));
+            }
+            // Wait for the exit-time TLS flush, not just the closure.
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        assert_eq!(fallback.map(AtomicU64::into_inner), [0; 6]);
+        assert_eq!(TOTALS.each_ref().map(|v| v.load(Ordering::Relaxed)), original.map(AtomicU64::into_inner));
     }
 
     #[test]

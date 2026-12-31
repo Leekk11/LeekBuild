@@ -45,10 +45,15 @@ test('header keeps the official domain visible until only icons fit and restores
   }
   const top = {
     querySelector: () => nav,
-    classList: { add: name => classes.add(name), remove: (...names) => names.forEach(name => classes.delete(name)) },
+    classList: { contains: name => classes.has(name), add: name => classes.add(name), remove: (...names) => names.forEach(name => classes.delete(name)) },
   }
   const app = { app: { querySelector: () => top }, getComputedStyle: () => ({ paddingInlineStart: '5px' }) }
   runInNewContext(launcherScript(fn.getText()), app)
+  classes.add('lb-sidebar')
+  available = 190
+  app.fitTopBar()
+  assert.deepEqual([...classes], ['lb-sidebar'])
+  classes.clear()
   for (const [width, expected] of [
     [380, []],
     [300, ['compact-links']],

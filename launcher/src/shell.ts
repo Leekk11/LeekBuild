@@ -5,6 +5,7 @@ import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip
 import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
 import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
+import { stopNativePreparation, syncNativePanel } from './native'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
@@ -234,6 +235,7 @@ function updateChrome(): void {
   const pane = el('pane')
   if (pane) pane.inert = state.editingProfile || state.updateInstalling
   syncRunnerControls()
+  syncNativePanel()
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.nav [role="tab"][data-tab]')) {
     const selected = btn.dataset.tab === primaryTab()
     btn.setAttribute('aria-selected', String(selected))
@@ -569,7 +571,7 @@ function renderPane(): void {
   updateChrome()
 }
 
-async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void> {
+async function launchProcess(kind: ProcessKind, playAfter = false, rebuild = false): Promise<void> {
   const installing = kind === 'play' ? state.runtimeAuto?.active : undefined
   if (state.starting && installing) {
     const stopped = state.runtimeAuto!.stop(true)
@@ -613,7 +615,7 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
           edit !== state.cacheEdit || revision !== state.updateRevision || !pathsReady(kind, state.pathStates)) return
     }
     if (kind === 'shaders') setPlayWhenDone(playAfter)
-    await invoke<void>('start_process', { config: state.config, kind, changes: {} })
+    await invoke<void>('start_process', { config: state.config, kind, changes: {}, ...(rebuild ? { rebuild } : {}) })
   } catch (error) {
     if (kind === 'shaders') setPlayWhenDone(false)
     state.telemetry.startedAt = null
@@ -784,6 +786,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'notice-open-graphics':
       selectSettingsSection('graphics', selectTab)
       break
+    case 'prepare-native':
+    case 'rebuild-native':
+      if (state.config.launch.engine === 'native') await launchProcess('shaders', false, name === 'rebuild-native')
+      break
+    case 'stop-native':
+      await stopNativePreparation()
+      break
     case 'prepare-play':
       if (!state.ready || isBusyProcess()) return
       await launchProcess('shaders', true)
@@ -849,7 +858,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'toggle-nomesh': {
-      if (state.process?.active || state.starting || state.stopping) break
+      if (state.process?.active || state.starting || state.stopping || state.config.launch.engine === 'native') break
       const next = !state.config.launch.nomesh
       state.config.launch.nomesh = next
       updateActionbar()
@@ -1034,7 +1043,7 @@ function mountShell(): void {
   listenForClose()
   window.addEventListener('resize', fitShell)
   void document.fonts.ready.then(fitShell)
-  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="30" height="30" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #34d399)"><mask id="leek-brand-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256"><rect width="256" height="256" fill="white"/><path fill="black" class="ink" d="M68 58h36v106h84v34H68V58zm62 84l58-84h-40l-34 52v32h16z"/></mask><rect mask="url(#leek-brand-cut)" x="12" y="12" width="232" height="232" rx="52"/></g></svg>`
+  const brandMark = `<svg class="brand-mark lb-leek-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="34" height="34" aria-hidden="true" data-tauri-drag-region><rect class="leek-badge" x="12" y="12" width="232" height="232" rx="54" fill="var(--surface, #171a20)" stroke="var(--border-strong, #373f4d)" stroke-width="8"/><path d="M66 16h124c28 0 50 22 50 50v26C168 72 104 98 16 144V66c0-28 22-50 50-50z" fill="#fff" fill-opacity="0.04"/><g class="leek-sprig"><g stroke="var(--fg-muted, #d8dfd0)" stroke-width="5" stroke-linecap="round" opacity="0.72"><path d="M65 189c-9 8-15 15-19 23"/><path d="M72 195c-7 9-11 16-13 24"/><path d="M60 183c-10 5-17 9-23 13"/></g><path fill="color-mix(in srgb, var(--accent, #8fbf6a) 74%, #000)" d="M108 136c0-36 8-68 27-93 7 25 9 53 3 81z"/><path fill="color-mix(in srgb, var(--accent, #8fbf6a) 74%, #000)" d="M122 146c30-2 62-12 89-34-25-6-53-4-79 10z"/><path fill="var(--accent, #8fbf6a)" d="M106 134c22-34 56-64 96-86-18 38-44 74-76 102z"/><path d="M119 139c23-29 47-55 71-79" fill="none" stroke="#fff" stroke-opacity="0.28" stroke-width="4" stroke-linecap="round"/><path fill="var(--fg, #f3f4f0)" d="M60 176c-8 10-2 26 12 22 14-4 36-24 60-50-6-10-14-18-24-22-20 22-38 38-48 50z"/><path d="M72 184c16-14 30-29 45-45" fill="none" stroke="#fff" stroke-opacity="0.52" stroke-width="4.5" stroke-linecap="round"/><path fill="var(--accent, #8fbf6a)" fill-opacity="0.4" d="M102 132c8 3 18 12 24 22l8-8c-6-10-16-18-26-22z"/></g></svg>`
   closeDropdown(app)
   app.innerHTML = `
     <div class="app-frame lb-frame" id="app-frame">
@@ -1078,11 +1087,11 @@ function mountShell(): void {
               <span class="lb-rail-dot" aria-hidden="true"></span><span>leekbuild.site · x64 v3</span>
             </button>
             <div class="lb-swatches" role="group" aria-label="${tx('Color Theme')}">
-              <button type="button" class="theme-chip lb-swatch" data-preset="ember" title="Leek Build" style="background:linear-gradient(135deg,#34d399,#0d5c3c)"></button>
-              <button type="button" class="theme-chip lb-swatch" data-preset="vice" title="Vice" style="background:linear-gradient(135deg,#ff4d8d,#5b21b6)"></button>
-              <button type="button" class="theme-chip lb-swatch" data-preset="ocean" title="Ocean" style="background:linear-gradient(135deg,#18e0d0,#1d4ed8)"></button>
-              <button type="button" class="theme-chip lb-swatch" data-preset="leonida" title="Leonida" style="background:linear-gradient(135deg,#ff9442,#92400e)"></button>
-              <button type="button" class="theme-chip lb-swatch" data-preset="obsidian" title="Obsidian" style="background:linear-gradient(135deg,#e4e4e7,#3f3f46)"></button>
+              <button type="button" class="theme-chip lb-swatch" data-preset="ember" title="Leek Build" style="background:linear-gradient(135deg,#232730 0%,#232730 52%,#8fbf6a 52%,#6a9649 100%)"></button>
+              <button type="button" class="theme-chip lb-swatch" data-preset="obsidian" title="Obsidian" style="background:linear-gradient(135deg,#18181b 0%,#18181b 52%,#f4f4f5 52%,#a1a1aa 100%)"></button>
+              <button type="button" class="theme-chip lb-swatch" data-preset="leonida" title="Leonida" style="background:linear-gradient(135deg,#28171e 0%,#28171e 52%,#ff9442 52%,#c2591a 100%)"></button>
+              <button type="button" class="theme-chip lb-swatch" data-preset="vice" title="Vice" style="background:linear-gradient(135deg,#1d132e 0%,#1d132e 52%,#ff4d8d 52%,#9d2a6b 100%)"></button>
+              <button type="button" class="theme-chip lb-swatch" data-preset="ocean" title="Ocean" style="background:linear-gradient(135deg,#112638 0%,#112638 52%,#38bdf8 52%,#1d4ed8 100%)"></button>
             </div>
             <button type="button" class="btn sm lb-palette-btn" id="sidebar-palette-btn" data-action="open-palette">
               ${icons.palette}<span>${tx('Palette Studio')}</span>

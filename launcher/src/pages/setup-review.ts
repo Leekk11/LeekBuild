@@ -185,7 +185,7 @@ const guides: Record<string, { intro?: string, steps: string[] }> = {
     ],
   },
   'dxr-nvidia-manual': {
-    intro: 'Leek Build only changes this itself when the core executable has an NVIDIA profile of its own. To change it by hand:',
+    intro: 'Leek Build only changes this itself when leek_build.exe has an NVIDIA profile of its own. To change it by hand:',
     steps: [
       'Open NVIDIA Profile Inspector and select the profile that contains leek_build.exe.',
       'Find the setting DXR (ID 0x00DE429A) and note its current value so you can put it back later.',

@@ -1,9 +1,10 @@
 //! `larp`: the command-line front end.
 //!
-//! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! Native creates its Windows program and shader pack under native/ beside
+//! the starter. Game-derived data and user profiles stay outside the checkout.
 
 mod agility;
+mod at_speed;
 mod batch_contexts;
 mod census;
 mod copyback;
@@ -14,13 +15,18 @@ mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+#[cfg(windows)]
+mod native;
 mod pieces;
+mod rage_opt;
 mod rain;
 mod record_room;
 mod run;
 mod shader;
 mod subrender;
 mod shader_manifest;
+mod shared_pages;
+mod thread_policy;
 mod translate;
 mod weather;
 
@@ -245,6 +251,14 @@ enum Command {
         /// capped at 24 (8 on AMD). Low memory can reduce concurrency.
         #[arg(long)]
         jobs: Option<usize>,
+        /// Prepare Native shaders and pipelines without starting gameplay.
+        #[cfg(windows)]
+        #[arg(long, conflicts_with_all = ["pipelines", "prepare_mode"])]
+        native: bool,
+        /// Remake the Native pack and refresh the pipeline list and driver cache.
+        #[cfg(windows)]
+        #[arg(long, requires = "native")]
+        rebuild: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -258,6 +272,10 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// Renderer for --execute (overrides LARP_ENGINE, defaults to Classic).
+        #[cfg(windows)]
+        #[arg(long, value_enum, requires = "execute")]
+        engine: Option<native::Engine>,
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
@@ -276,6 +294,24 @@ enum Command {
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
+    },
+    /// Make the native version's list of the game's pipelines from those this
+    /// PC's sessions wrote (`native/docs/PC_SYSTEM.md`); a start does this by itself.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    PipelineList {
+        out: PathBuf,
+        /// The lists to take (default: those in the cache).
+        from: Vec<PathBuf>,
+        /// The title's executable, for the shadow maps' other sizes.
+        #[arg(long)]
+        game: Option<PathBuf>,
+        /// Compare what is made with this list.
+        #[arg(long)]
+        against: Option<PathBuf>,
+        /// Write only normalized, distinct entries from the supplied lists.
+        #[arg(long, requires = "from")]
+        carry: bool,
     },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
@@ -306,6 +342,17 @@ fn main() -> Result<()> {
         tune_allocator();
         larp_gpu::on_allocator_purge(purge_allocator);
     }
+    #[cfg(windows)]
+    let arguments = {
+        // Native workers are separate processes. No Classic device, settings or mods here.
+        if let Some(code) = native::helper() {
+            std::process::exit(code);
+        }
+        let Some(arguments) = native::arguments() else { return Ok(()) };
+        arguments
+    };
+    #[cfg(not(windows))]
+    let arguments = std::env::args_os();
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
     larp_core::logging::init();
     struct LogFlushGuard;
@@ -339,7 +386,7 @@ fn main() -> Result<()> {
     );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::try_parse().unwrap_or_else(|error| {
+    let cli = Cli::try_parse_from(arguments).unwrap_or_else(|error| {
         larp_core::logging::flush();
         error.exit()
     });
@@ -429,8 +476,16 @@ fn main() -> Result<()> {
             pipelines,
             prepare_mode,
             jobs,
+            #[cfg(windows)]
+            native,
+            #[cfg(windows)]
+            rebuild,
         } => {
             use translate::PrepareMode;
+            #[cfg(windows)]
+            if native || (!pipelines && prepare_mode.is_none() && native::requested(None)) {
+                return native::prepare_shaders(&paths, console, jobs, rebuild);
+            }
             // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
             let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
@@ -444,6 +499,8 @@ fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
+            #[cfg(windows)]
+            engine,
             console,
             stream_budget,
             card_budget,
@@ -451,10 +508,29 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                #[cfg(windows)]
+                {
+                    let run = native::Run {
+                        game: &exe,
+                        series_s: matches!(console, Console::SeriesS),
+                        stream_budget,
+                        card_budget,
+                        arguments: &title_args,
+                    };
+                    if let native::Start::Over(code) = native::start(&run, engine)? {
+                        larp_core::logging::flush();
+                        std::process::exit(code);
+                    }
+                }
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
+        #[cfg(windows)]
+        Command::PipelineList { out, from, game, against, carry } => {
+            larp_core::ensure_outside_repo(&out)?;
+            native::pipeline_list(&out, from, game, against.as_deref(), carry)
         }
         Command::Config => show_config(),
         Command::Nvprofile => {
@@ -497,6 +573,28 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[cfg(windows)]
+    #[test]
+    fn native_is_explicit_and_classic_commands_keep_their_shape() {
+        use native::Engine;
+        let cli = |args: &[&str]| Cli::try_parse_from(["leek_build"].into_iter().chain(args.iter().copied()));
+        let classic = cli(&["run", "test.exe", "--execute"]).unwrap().command;
+        assert!(matches!(classic, Command::Run { engine: None, .. }));
+        for (name, engine) in [("native", Engine::Native), ("classic", Engine::Classic)] {
+            let run = cli(&["run", "test.exe", "--execute", "--engine", name, "--", "-skipToIIS"]).unwrap().command;
+            assert!(matches!(run, Command::Run { engine: Some(which), title_args, .. } if engine == which && title_args == ["-skipToIIS"]));
+        }
+        assert!(cli(&["run", "test.exe", "--engine", "native"]).is_err());
+        assert!(cli(&["run", "test.exe", "--execute", "--engine", "other"]).is_err());
+        let prep = cli(&["prepare-shaders", "game", "--native", "--rebuild", "--console", "series-s", "--jobs", "2"]).unwrap().command;
+        assert!(matches!(prep, Command::PrepareShaders { native: true, rebuild: true, console: Console::SeriesS, jobs: Some(2), .. }));
+        assert!(cli(&["prepare-shaders", "--native", "--pipelines"]).is_err());
+        assert!(cli(&["prepare-shaders", "--native", "--prepare-mode", "balanced"]).is_err());
+        assert!(cli(&["prepare-shaders", "--rebuild"]).is_err());
+        let classic = cli(&["prepare-shaders"]).unwrap().command;
+        assert!(matches!(classic, Command::PrepareShaders { native: false, rebuild: false, .. }));
+    }
 
     #[test]
     fn digest_flags_are_paired() {

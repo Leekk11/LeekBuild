@@ -26,6 +26,8 @@ pub struct LoadedImage {
     module: HMODULE,
     path: PathBuf,
     info: ImageInfo,
+    /// Actual static slot, only when guard folding was verified and applied.
+    eager_tls: Option<u32>,
 }
 
 // SAFETY: HMODULE is a process-wide handle (the base address); using it from
@@ -74,15 +76,16 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             }
         );
     }
-    let loaded = LoadedImage {
+    let mut loaded = LoadedImage {
         module,
         path,
         info: prepared.info.clone(),
+        eager_tls: None,
     };
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
-        unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        loaded.eager_tls = unsafe { crate::tls::redirect(loaded.base(), prepared) }?;
     }
     // SAFETY: just mapped, and no title code has run.
     unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
@@ -498,6 +501,17 @@ impl LoadedImage {
                 }
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
+                // This thread predates attached(), so ON_THREAD could not
+                // deliver the executable's thread notice. Subsequent workers
+                // receive the same callback via threads::on_thread.
+                if let Some(slot) = self.eager_tls {
+                    // SAFETY: mapped retail image and its OS-allocated slot,
+                    // imports bound, dependencies and process attach complete.
+                    unsafe {
+                        self.run_tls_callbacks(crate::threads::DLL_THREAD_ATTACH);
+                        crate::tls::check_initialized(slot)?;
+                    }
+                }
                 crate::threads::attached(self.base());
                 type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.

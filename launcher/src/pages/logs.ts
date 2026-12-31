@@ -10,10 +10,16 @@ import { esc, renderChoices, renderSwitch } from '../ui'
 import { type Page } from '../views'
 import { LogBuffer, logSearch, matchesLog, type StoredLogLine } from './log-buffer'
 
-function refineFailureNotice({ kind, message: raw, startupError, total }: ProcessStatus): { text: string; actions: NoticeAction[] } {
+function refineFailureNotice({ kind, message: raw, startupError, total, nativeStage }: ProcessStatus): { text: string; actions: NoticeAction[] } {
   // Keep native crash details in Logs. Only the current child's diagnosis
   // can offer a startup action, never an HRESULT quoted in another message.
   const logs = { label: 'Open Logs Folder', action: 'open-logs' }
+  if (nativeStage && nativeStage !== 'running' && raw.includes('runs without Resizable BAR, and the Native version needs it.')) {
+    return {
+      text: t('Native requires CPU-visible VRAM. Check Resizable BAR and Above 4G Decoding in your BIOS and driver, or select Classic in Graphics.'),
+      actions: [{ label: 'Open Graphics Settings', action: 'notice-open-graphics', primary: true }, logs],
+    }
+  }
   if (startupError === 'agility') {
     if (state.boot?.platform?.agility === false) return {
       text: t('Direct3D 12 could not start. Check the runner and vkd3d-proton in System.'),

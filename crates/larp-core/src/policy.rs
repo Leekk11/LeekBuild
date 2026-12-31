@@ -19,7 +19,7 @@ fn compiled_workspace_root() -> PathBuf {
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
-        "refusing to use {path} for game-derived data: it is inside the VODKA source tree \
+        "refusing to use {path} for game-derived data: it is inside the Leek Build source tree \
          ({root}). Keep game files, caches and outputs outside the repository"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
@@ -135,7 +135,9 @@ mod tests {
     #[test]
     fn the_tree_this_was_built_from_is_refused() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert!(inside(here));
+        let error = ensure_outside_repo(here).unwrap_err();
+        assert!(matches!(error, PolicyError::InsideRepo { .. }));
+        assert!(error.to_string().contains("inside the Leek Build source tree"));
         assert!(inside(&here.join("src").join("policy.rs")));
         assert!(inside(&here.join("not").join("there").join("yet")));
         assert!(inside(

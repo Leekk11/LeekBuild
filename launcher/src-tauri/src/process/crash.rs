@@ -82,7 +82,7 @@ const SYSTEM: &str = "Review the PC checks in System.";
 const ACCESS: u32 = 0xc000_0005;
 const RTSS_CAUSE: &str = "RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.";
 const RTSS_STEPS: &[&str] = &[
-    "Close RTSS or set Application detection level to None for the game core executable, then restart the game. MSI Afterburner can stay open without its overlay.",
+    "Close RTSS or set Application detection level to None for leek_build.exe, then restart the game. MSI Afterburner can stay open without its overlay.",
     "If the game still crashes, try disabling Frame Generation.",
 ];
 

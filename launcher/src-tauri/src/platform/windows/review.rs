@@ -64,7 +64,7 @@ pub(crate) fn vodka_runner(exe: &Path) -> bool {
 
 fn runner(config: &Config) -> Result<&Path> {
     let exe = crate::pcsetup::setup_runner(&config.paths.larp_exe)?;
-    anyhow::ensure!(vodka_runner(exe), "Select a Leek Build core (leek_build.exe or vodka.exe) first.");
+    anyhow::ensure!(vodka_runner(exe), "Select a Leek Build core (leek_build.exe) first.");
     Ok(exe)
 }
 

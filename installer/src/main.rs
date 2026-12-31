@@ -57,7 +57,7 @@ fn can_write_dir(dir: &Path) -> bool {
 }
 
 fn stop_running_processes() {
-    for img in ["leek_build-launcher.exe", "leek_build.exe", "leek_build_nomesh.exe"] {
+    for img in ["leek_build-launcher.exe", "leek_build.exe", "leek_build_nomesh.exe", "leek-native.exe"] {
         let _ = Command::new("taskkill.exe")
             .args(["/F", "/IM", img])
             .creation_flags(CREATE_NO_WINDOW)

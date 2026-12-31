@@ -63,6 +63,7 @@ test('System opens the selected component or root by ID and never asks for a dir
 
 test('offline build excludes updater calls and respects platform Agility flag', async () => {
   const s = fixture()
+  s.boot.platform.updateMode = 'offline'
   assert.match(s.updateMenu(), /Offline build/)
   assert.doesNotMatch(s.updateMenu(), /check-update|previous-versions|data-link="releases"/)
   await s.checkForUpdates(false)

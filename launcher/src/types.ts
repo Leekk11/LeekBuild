@@ -36,6 +36,7 @@ export interface Paths {
 }
 
 export interface LaunchOptions {
+  engine: 'classic' | 'native'
   console: string
   resolution: string
   skipIntro: boolean
@@ -255,6 +256,7 @@ export interface Hardware {
 }
 
 export interface ProcessStatus {
+  nativeStage?: 'starting' | 'pack' | 'pipelines' | 'running'
   kind: ProcessKind
   active: boolean
   message: string

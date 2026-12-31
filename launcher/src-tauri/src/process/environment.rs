@@ -67,6 +67,7 @@ pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
 /// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
 #[cfg(windows)]
 pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
+    "LARP_ENGINE",
     "LARP_LOG",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
@@ -211,6 +212,34 @@ pub(super) fn build(
     )
 }
 
+fn classic_shader_dir(config: &Config, root: &Path) -> Result<PathBuf> {
+    let shader_replace = if config.launch.nomesh {
+        let nomesh_sr = root.join("shader-replace-nomesh");
+        if nomesh_sr.is_dir() {
+            Some(nomesh_sr)
+        } else {
+            anyhow::bail!(
+                "Missing 'shader-replace-nomesh' folder next to the core executable ({}). Reinstall or update Leek Build.",
+                nomesh_sr.display()
+            );
+        }
+    } else {
+        crate::pcsetup::resolve_shader_replace_dir(config, root)
+    };
+    let Some(dir) = shader_replace else {
+        #[cfg(target_os = "linux")]
+        anyhow::bail!(
+            "Missing shader-replace folder. Extract the complete Linux archive or fix Settings → Advanced → Overrides → Shader replacements folder."
+        );
+        #[cfg(windows)]
+        anyhow::bail!(
+            "Missing 'shader-replace' folder next to the core executable ({}). Place the matching shader-replace folder next to leek_build.exe.",
+            root.join("shader-replace").display()
+        );
+    };
+    Ok(dir)
+}
+
 struct LaunchAdapter<'a> {
     warp: Option<&'a std::ffi::OsStr>,
     display: Option<(u32, u32)>,
@@ -232,7 +261,9 @@ fn build_for_adapter(
     } = adapter;
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
-    if config.launch.nomesh {
+    let native = native::selected(config, kind);
+    let nomesh = config.launch.nomesh && !native;
+    if nomesh {
         let nomesh_exe = root.join("leek_build_nomesh.exe");
         if !nomesh_exe.is_file() {
             anyhow::bail!(
@@ -254,21 +285,30 @@ fn build_for_adapter(
         return Ok(child);
     }
 
+    if native {
+        native::check(root)?;
+    }
+    #[cfg(windows)]
+    child.env("LARP_ENGINE", &config.launch.engine);
+
     #[cfg(windows)]
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
-    config::validate_path("shaderReplace", &paths.shader_replace)?;
+    if !native {
+        config::validate_path("shaderReplace", &paths.shader_replace)?;
+    }
 
     // Both run and prepare-shaders open this subdirectory. A valid cache
     // root can still contain a file or an inaccessible folder named shaders.
     // Isolate NoMesh mode into its own cache subfolder so standard shader-key
     // caches are never mixed or invalidated when toggling NoMesh on/off.
-    let effective_cache_dir = if config.launch.nomesh {
+    let effective_cache_dir = if nomesh {
         paths.cache_dir.join("nomesh")
     } else {
         paths.cache_dir.clone()
     };
-    let shaders = config::writable_dir(&effective_cache_dir.join("shaders"))?;
+    let cache_part = if native { "pipelines/pc" } else { "shaders" };
+    let shaders = config::writable_dir(&effective_cache_dir.join(cache_part))?;
     if write {
         fs::create_dir_all(&shaders).with_context(|| {
             format!("Creating the shader cache directory: {}", shaders.display())
@@ -277,31 +317,9 @@ fn build_for_adapter(
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &effective_cache_dir);
-    let shader_replace = if config.launch.nomesh {
-        let nomesh_sr = root.join("shader-replace-nomesh");
-        if nomesh_sr.is_dir() {
-            Some(nomesh_sr)
-        } else {
-            anyhow::bail!(
-                "Missing 'shader-replace-nomesh' folder next to the core executable ({}). Reinstall or update Leek Build.",
-                nomesh_sr.display()
-            );
-        }
-    } else {
-        crate::pcsetup::resolve_shader_replace_dir(config, root)
-    };
-    let Some(dir) = shader_replace else {
-        #[cfg(target_os = "linux")]
-        anyhow::bail!(
-            "Missing shader-replace folder. Extract the complete Linux archive or fix Settings → Advanced → Overrides → Shader replacements folder."
-        );
-        #[cfg(windows)]
-        anyhow::bail!(
-            "Missing 'shader-replace' folder next to the core executable ({}). Place the matching shader-replace folder next to leek_build.exe / vodka.exe.",
-            root.join("shader-replace").display()
-        );
-    };
-    child.env("LARP_SHADER_REPLACE", dir);
+    if !native {
+        child.env("LARP_SHADER_REPLACE", classic_shader_dir(config, root)?);
+    }
     let launch = &config.launch;
     if kind == Kind::Shaders {
         // Match the screen effects selected during play without requiring a writable profile.
@@ -310,8 +328,8 @@ fn build_for_adapter(
         }
         // shader_cache::pipeline_host bypasses the offline hardware host for WARP.
         // Keep software validation independent of gameplay's plugin settings.
-        if (!crate::platform::WRAPPED && launch.prepare_mode != "balanced")
-            || warp.is_some_and(|v| v == "1")
+        if !native && ((!crate::platform::WRAPPED && launch.prepare_mode != "balanced")
+            || warp.is_some_and(|v| v == "1"))
         {
             return Ok(child);
         }
@@ -490,7 +508,7 @@ fn build_for_adapter(
             child.env("LARP_DUALSENSE", "auto").env("LARP_DS_SDL", "1");
         }
     }
-    if !crate::platform::WRAPPED && kind == Kind::Shaders {
+    if !native && !crate::platform::WRAPPED && kind == Kind::Shaders {
         return Ok(child);
     }
 
@@ -524,6 +542,7 @@ fn build_for_adapter(
                 "0"
             } else {
                 match launch.perf_overlay_mode.as_str() {
+                    "compact" if native => "mini",
                     "compact" => "compact",
                     "simple" => "simple",
                     _ => "1",
@@ -610,6 +629,10 @@ fn build_for_adapter(
         return Ok(child);
     }
     ctx.play(&mut child, config);
+    if native {
+        // Older cores must reject Native explicitly instead of quietly starting Classic.
+        child.args(["--engine", "native"]);
+    }
     child.args(["--console", &launch.console]);
     for (flag, value) in [
         ("--stream-budget", launch.stream_budget),

@@ -20,6 +20,10 @@ pub(super) fn append_action_args(
         Kind::Play => {} // Already built by prepare_command.
         Kind::Shaders => {
             crate::platform::prepare(child, config, translate);
+            if crate::native::selected(config, kind) {
+                child.args(["--native", "--console", &config.launch.console]);
+                return;
+            }
             // Offline pipelines are keyed by console. Legacy translate has no such flag.
             if !translate {
                 child.args(["--console", &config.launch.console]);

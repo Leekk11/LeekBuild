@@ -169,9 +169,16 @@ def tree(root):
             yield entry
 
 
+# Keep archived inventories readable, but never mix executable pairs.
+EXECUTABLE_PAIRS = (
+    frozenset(("leek_build.exe", "leek_build-launcher.exe")),
+    frozenset(("vodka.exe", "vodka-launcher.exe")),
+)
+
+
 def file_role(name):
     return "sidecar" if name.startswith("shader-replace/") else (
-        "executable" if name in ("vodka.exe", "vodka-launcher.exe") else "file")
+        "executable" if any(name in pair for pair in EXECUTABLE_PAIRS) else "file")
 
 
 def file_list(root):
@@ -202,7 +209,8 @@ def inventory(files):
     require(names == sorted(names, key=str.encode) and len(folded) == len(names), "duplicate or unsorted file")
     for name in folded:
         require(not any(p.as_posix() in folded for p in Path(name).parents), "file shadows directory")
-    require({"vodka.exe", "vodka-launcher.exe"} <= set(names) and
+    executables = {n for n in names if file_role(n) == "executable"}
+    require(executables in EXECUTABLE_PAIRS and
             any(n.startswith("shader-replace/") for n in names), "incomplete package")
     full, sides = hashlib.sha256(), hashlib.sha256()
     for f in files:

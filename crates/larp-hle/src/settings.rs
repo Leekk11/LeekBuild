@@ -31,8 +31,9 @@ mod menu;
 mod panels;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
@@ -1197,6 +1198,11 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        // Keep the temporary shadow value out of Opt::title and let it
+        // through even when the player has an explicit settings file pick.
+        if o.def.key == SHADOW_KEY && active_shadow_reset().is_some_and(|r| r.holding(was)) {
+            continue;
+        }
         // Never remember the one-frame refresh as the title's default.
         // A genuine change by the title still wins, including during the step.
         let was = if o.def.key == "hdr_black_level" {
@@ -1461,6 +1467,124 @@ pub unsafe fn updating(manager: usize) {
     unsafe { count::entered(manager) };
 }
 
+/// Adapted from codyrainy1/LarpCeption and larpcity (ae376d26a, fc757099f,
+/// 53c96af60, GPL-3.0-or-later). Start the clock only in the world. The
+/// settings manager handles both changes, including while ticks are paused.
+pub fn shadow_reset_tick() {
+    SHADOW_RESET.get_or_init(|| {
+        let delay = shadow_delay(std::env::var("LARP_SHADOW_RESET_ONCE").ok().as_deref())?;
+        Some(ShadowReset::new(Instant::now(), delay))
+    });
+}
+
+const SHADOW_KEY: &str = "directional_shadow_quality";
+static SHADOW_RESET: OnceLock<Option<ShadowReset>> = OnceLock::new();
+
+fn shadow_delay(value: Option<&str>) -> Option<Duration> {
+    const DEFAULT: Duration = Duration::from_secs(40);
+    let Some(text) = value.map(str::trim) else {
+        return Some(DEFAULT);
+    };
+    if matches!(
+        text.to_ascii_lowercase().as_str(),
+        "" | "0" | "off" | "false" | "no"
+    ) {
+        return None;
+    }
+    match text
+        .parse::<f64>()
+        .ok()
+        .and_then(|v| Duration::try_from_secs_f64(v).ok())
+    {
+        Some(delay) => (!delay.is_zero()).then_some(delay),
+        None => {
+            tracing::warn!(
+                value = text,
+                "invalid LARP_SHADOW_RESET_ONCE, using 40 seconds"
+            );
+            Some(DEFAULT)
+        }
+    }
+}
+
+struct ShadowStep {
+    given: Instant,
+    original: f64,
+    temporary: f64,
+}
+
+struct ShadowReset {
+    first_tick: Instant,
+    delay: Duration,
+    step: OnceLock<ShadowStep>,
+    done: AtomicBool,
+}
+
+impl ShadowReset {
+    fn new(first_tick: Instant, delay: Duration) -> Self {
+        Self {
+            first_tick,
+            delay,
+            step: OnceLock::new(),
+            done: AtomicBool::new(false),
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        match self.step.get() {
+            None => now.duration_since(self.first_tick) >= self.delay,
+            Some(step) => now.duration_since(step.given) >= Duration::from_secs(2),
+        }
+    }
+
+    fn holding(&self, value: f64) -> bool {
+        !self.done.load(Ordering::Acquire) && self.step.get().is_some_and(|s| s.temporary == value)
+    }
+
+    // Only called with the settings lock held and both manager flags clear.
+    // Time the hold from submission, even when the manager was busy at 40s.
+    fn change(&self, opt: &Opt, current: f64, now: Instant) -> Option<f64> {
+        if self.done.load(Ordering::Acquire) {
+            return None;
+        }
+        if opt.queued.is_some() {
+            self.done.store(true, Ordering::Release);
+            return None;
+        }
+        if !self.due(now) {
+            return None;
+        }
+        if let Some(step) = self.step.get() {
+            self.done.store(true, Ordering::Release);
+            // Preserve a newer change made directly by the title.
+            return (current == step.temporary).then_some(step.original);
+        }
+        if opt.title.is_none()
+            || opt.written().or(opt.title) != Some(current)
+            || !opt.def.choices.iter().any(|c| c.value == current)
+        {
+            self.done.store(true, Ordering::Release);
+            return None;
+        }
+        let temporary = if current == 0.0 { 1.0 } else { 0.0 };
+        self.step
+            .set(ShadowStep {
+                given: now,
+                original: current,
+                temporary,
+            })
+            .ok()?;
+        Some(temporary)
+    }
+}
+
+fn active_shadow_reset() -> Option<&'static ShadowReset> {
+    SHADOW_RESET
+        .get()?
+        .as_ref()
+        .filter(|r| !r.done.load(Ordering::Acquire))
+}
+
 /// At the entry of `frame_settings_mgr_needs_update(manager)`: a change
 /// waiting to take effect in this run goes to the manager's set in a copy
 /// of its current block, unless the manager holds a pending or a
@@ -1487,7 +1611,8 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: the caller's.
         unsafe { hdr_step(manager) };
     }
-    if !QUEUED.load(Ordering::Acquire) {
+    let shadow = active_shadow_reset();
+    if !QUEUED.load(Ordering::Acquire) && !shadow.is_some_and(|r| r.due(Instant::now())) {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1517,6 +1642,19 @@ pub unsafe fn asking(manager: usize) {
     let mut given = Vec::new();
     let mut live_frame_rate = None;
     let mut recalc_draw_scale = false;
+    // Use the ordinary menu submission path with a transient numeric field.
+    // A queued menu edit takes precedence, including during the hold.
+    if let Some(reset) = shadow
+        && s.live && s.applied
+        && let Some(o) = s.opts.iter().find(|o| o.def.key == SHADOW_KEY)
+        // SAFETY: the aligned copy contains the field described by the catalog.
+        && let Some(current) = unsafe { get(block, o.def.target) }
+        && let Some(value) = reset.change(o, current, Instant::now())
+    {
+        // SAFETY: the same field of our writable copy.
+        unsafe { put(block, o.def.target, value) };
+        given.push(format!("{SHADOW_KEY}={value}"));
+    }
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -1801,6 +1939,98 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_reset_delay_and_kill_switch() {
+        for off in ["0", "0.0", " OFF ", "False", "no", ""] {
+            assert_eq!(shadow_delay(Some(off)), None);
+        }
+        assert_eq!(shadow_delay(None), Some(Duration::from_secs(40)));
+        assert_eq!(
+            shadow_delay(Some(" 1.25 ")),
+            Some(Duration::from_millis(1250))
+        );
+        for bad in ["-1", "inf", "NaN", "1e90", "bad"] {
+            assert_eq!(shadow_delay(Some(bad)), Some(Duration::from_secs(40)));
+        }
+    }
+
+    fn shadow_option(title: Option<f64>) -> Opt {
+        let def = SETTINGS.iter().find(|def| def.key == SHADOW_KEY).unwrap();
+        assert_eq!(
+            def.target,
+            Target::Field {
+                at: 0x4a0,
+                kind: Kind::I32
+            }
+        );
+        assert!(matches!(def.when, When::Reset));
+        Opt {
+            def,
+            title,
+            env: None,
+            wanted: None,
+            running: None,
+            queued: None,
+        }
+    }
+
+    #[test]
+    fn shadow_reset_restores_every_numeric_level_once_without_changing_picks() {
+        let start = Instant::now();
+        for original in [0.0, 1.0, 2.0, 3.0] {
+            for explicit in [false, true] {
+                let mut opt = shadow_option(Some(if explicit { 1.0 } else { original }));
+                let pick = explicit.then_some(original as usize);
+                opt.running = pick;
+                opt.wanted = pick;
+                let reset = ShadowReset::new(start, shadow_delay(None).unwrap());
+                assert_eq!(
+                    reset.change(&opt, original, start + Duration::from_secs(39)),
+                    None
+                );
+                assert!(reset.due(start + Duration::from_secs(40)));
+                let given = start + Duration::from_secs(45);
+                let temp = reset.change(&opt, original, given).unwrap();
+                assert_ne!(original, temp);
+                assert!(reset.holding(temp));
+                assert_eq!(
+                    reset.change(&opt, temp, given + Duration::from_millis(1999)),
+                    None
+                );
+                let back = given + Duration::from_secs(2);
+                assert_eq!(reset.change(&opt, temp, back), Some(original));
+                assert!(!reset.holding(temp));
+                assert_eq!(
+                    reset.change(&opt, original, back + Duration::from_secs(60)),
+                    None
+                );
+                assert_eq!((opt.running, opt.wanted, opt.queued), (pick, pick, None));
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_reset_skips_unknown_levels_and_yields_to_new_edits() {
+        let now = Instant::now();
+        for (title, actual) in [(None, 1.0), (Some(4.0), 4.0), (Some(1.0), 2.0)] {
+            let reset = ShadowReset::new(now, Duration::ZERO);
+            assert_eq!(reset.change(&shadow_option(title), actual, now), None);
+        }
+        for menu in [true, false] {
+            let mut opt = shadow_option(Some(2.0));
+            let reset = ShadowReset::new(now, Duration::ZERO);
+            assert_eq!(reset.change(&opt, 2.0, now), Some(0.0));
+            if menu {
+                opt.queued = Some(Some(3));
+                assert_eq!(reset.change(&opt, 0.0, now), None);
+                assert_eq!(opt.queued, Some(Some(3)));
+            } else {
+                assert_eq!(reset.change(&opt, 3.0, now + Duration::from_secs(2)), None);
+            }
+            assert_eq!(reset.change(&opt, 0.0, now + Duration::from_secs(5)), None);
+        }
+    }
 
     #[test]
     fn taa_off_survives_boot_and_live_upscaler_switches() {

@@ -1,5 +1,5 @@
 //! More recording threads than the title's build has: six to eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is), plus
+//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 keeps the native pool), plus
 //! a Dynamic LPT render-phase scheduler, 4-way Lighting phase split, phase 11
 //! split, and critical-path thread priority boost (Lighting & RT phase 78) on
 //! byte-verified retail `1.0.2.1`.
@@ -467,6 +467,24 @@ mod tests {
         // Live non-zero EMA overrides cold-start seed weights.
         assert_eq!(lpt_resolve_weight(3_456, PhaseSeedKind::LightB, true, true, false, 1, 0), 3_456);
         assert_eq!(lpt_resolve_weight(9_876, PhaseSeedKind::Normal, false, false, false, 78, 0x0093_cd10), 9_876);
+    }
+
+    #[test]
+    fn native_phase_only_wrapper_forwards_the_call_and_releases_its_guard() {
+        extern "system" fn sample(a: usize, b: usize, c: usize, d: usize) -> u64 {
+            if larp_core::phase::in_run_phases() {
+                (1000 * a + 100 * b + 10 * c + d) as u64
+            } else {
+                0
+            }
+        }
+        assert!(!larp_core::phase::in_run_phases());
+        NATIVE_ORIGINAL.store(sample as *const () as usize, Ordering::Release);
+        let result = native_phases(1, 2, 3, 4);
+        NATIVE_ORIGINAL.store(0, Ordering::Release);
+        assert_eq!(result, 1234);
+        assert!(!larp_core::phase::in_run_phases());
+        assert!(!phase_prefix_matches(RUN_PHASES_ENTRY));
     }
 
     #[test]
@@ -2528,12 +2546,49 @@ larp_track_clear_first:
 /// `frame_run_render_phases` as it was.
 static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 
+// The original five-worker path skips the array moves and the regular detour.
+// Only that path can use a phase-only wrapper, after both futex sites succeed.
+static NATIVE_POOL: AtomicBool = AtomicBool::new(false);
+// Keep RUN_PHASES zero here. The split scheduler requires the full wrapper.
+static NATIVE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn native_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
+    let _render_phase = larp_core::phase::enter_run_phases();
+    // SAFETY: same ABI as run_phases. The trampoline is published before use.
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(NATIVE_ORIGINAL.load(Ordering::Acquire)) };
+    original(list, b, c, d)
+}
+
+/// # Safety
+/// Called only in the verified, full-size retail image before the first title thread.
+pub(crate) unsafe fn observe_native_phases(base: usize) {
+    if !NATIVE_POOL.load(Ordering::Acquire) || RUN_PHASES.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let at = base + RETAIL_RUN_PHASES_RVA;
+    // SAFETY: verify through the first loader-relocated TLS load (excluded).
+    let code = unsafe { std::slice::from_raw_parts(at as *const u8, PHASE_PREFIX) };
+    if !phase_prefix_matches(code) {
+        tracing::warn!("native recording threads: unexpected run_phases code, skipping phase hint");
+        return;
+    }
+    // SAFETY: three complete register pushes, with no relative operands.
+    let placed = unsafe {
+        larp_loader::detour(at, &RUN_PHASES_ENTRY[..6], &[], native_phases as *const () as usize, &NATIVE_ORIGINAL)
+    };
+    if let Err(error) = placed {
+        tracing::warn!(%error, "native recording threads: could not install phase hint");
+    }
+}
+
 /// In place of `frame_run_render_phases(list)`, whose first call makes the
 /// recording threads: before that call, the added threads' elements of the
 /// arrays marked so become copies of the build's last one (which no thread
 /// has had for its own yet), their wait semaphores are made, and the
 /// setters start to run for them too.
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
+    let _render_phase = larp_core::phase::enter_run_phases();
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
         let Some(live) = LIVE.get() else { return };
@@ -2612,6 +2667,15 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
 /// Retail `1.0.2.1` executable BLAKE3 digest (`larp_game::hooks`).
 const RETAIL_1_0_2_1_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const RETAIL_RUN_PHASES_RVA: usize = 0x43C_38A0;
+pub(crate) const RUN_PHASES_ENTRY: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78,
+];
+pub(crate) const PHASE_PREFIX: usize = 0x15f;
+
+pub(crate) fn phase_prefix_matches(code: &[u8]) -> bool {
+    code.len() == PHASE_PREFIX && code.starts_with(RUN_PHASES_ENTRY)
+        && blake3::hash(code).to_hex().as_str() == "cceb3805ce72b3916866586d0535a296e32d33d79c957276816b65bbda97fdef"
+}
 
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
@@ -7024,10 +7088,20 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        NATIVE_POOL.store(is_retail_1_0_2_1(blake3_hex, s.run_phases), Ordering::Release);
         tracing::info!("recording threads: {BUILT} (native), title async compute switch unchanged, no wave LPT or phase splits");
         install_lpt_scheduler(blake3_hex, s, base, BUILT);
         return;
     };
+    if blake3_hex.eq_ignore_ascii_case(RETAIL_1_0_2_1_BLAKE3) {
+        // Verify the shared phase-guard detour before relocating any arrays.
+        // SAFETY: the loader selected this table for the mapped retail image.
+        let check = ByteCheck { name: "run_phases", rva: RETAIL_RUN_PHASES_RVA, expected: RUN_PHASES_ENTRY };
+        if s.run_phases != check.rva || unsafe { verify_byte_checks(base, &[check]) }.is_err() {
+            tracing::warn!("recording threads: unexpected run_phases entry, keeping native workers");
+            return;
+        }
+    }
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");

@@ -40,6 +40,7 @@ use crate::list::{WorkerSlot, pack_owner, unpack_owner};
 use super::{Shader, headroom};
 use super::host::{GraphicsState, HostPipeline};
 
+mod driver_threads;
 mod prebind;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
@@ -115,20 +116,38 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
 }
 
 /// Minimum free physical RAM and Windows commit headroom required to keep
-/// unseen `graphics_no_depth` PSOs resident (4 GiB in `Auto`/`All`).
-/// Drawn/bake/cull use 2 GiB. Only `Force` uses 1.5 GiB for all groups.
+/// unseen `graphics_no_depth` PSOs resident (4 GiB in `Auto`/`All`, raised to
+/// 6 GiB on <= 16 GiB RAM systems in `Auto` to prevent pagefile thrashing;
+/// opt-in `LARP_PRELOAD_16G_BALANCED=1` lowers it to 4.5 GiB). Both physical
+/// and commit limits still apply. Drawn/bake/cull use 2 GiB. Only `Force` uses
+/// 1.5 GiB for all groups.
 const PRELOAD_UNSEEN_FLOOR_BYTES: u64 = 4 << 30;
+const PRELOAD_UNSEEN_FLOOR_16G_BYTES: u64 = 9 << 29;
 const PRELOAD_DRAWN_FLOOR_BYTES: u64 = 2 << 30;
 const PRELOAD_ALL_FLOOR_BYTES: u64 = 1536 << 20;
 const PRELOAD_RECOVERY_MARGIN: u64 = 512 << 20;
 
 fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
+    preload_floor_for_ram(mode, tier, None)
+}
+
+fn preload_floor_for_ram(mode: PreloadNoDepthMode, tier: u8, ram_gib: Option<u64>) -> Option<u64> {
+    preload_floor_policy(mode, tier, ram_gib, crate::cpu_opts::preload_16g_balanced())
+}
+
+fn preload_floor_policy(mode: PreloadNoDepthMode, tier: u8, ram_gib: Option<u64>, balanced: bool) -> Option<u64> {
     match (mode, tier) {
         (PreloadNoDepthMode::Off, _) | (_, TIER_NONE) => None,
         (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Drawn, _) => None,
         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED) => {
+            if ram_gib.is_some_and(|g| g <= 16) {
+                Some(if balanced { PRELOAD_UNSEEN_FLOOR_16G_BYTES } else { 6 << 30 })
+            } else {
+                Some(PRELOAD_UNSEEN_FLOOR_BYTES)
+            }
+        }
         (PreloadNoDepthMode::Auto, _) => None,
         (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::All, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
@@ -420,7 +439,9 @@ pub(crate) fn drawn_preload_floor() -> Option<u64> {
 }
 
 fn preload_allowed_for(tier: u8) -> bool {
-    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
+    static RAM_GIB: OnceLock<Option<u64>> = OnceLock::new();
+    let ram_gib = *RAM_GIB.get_or_init(total_ram_gib);
+    let Some(floor) = preload_floor_for_ram(preload_no_depth_mode(), tier, ram_gib) else {
         return false;
     };
     static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -2517,12 +2538,12 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     set_worker_phase(&AT_PHASES, true);
-    sync_driver_compiler_priority(true);
+    driver_threads::sync(true);
     while phases_pending(&LISTING, &WAITING) {
         std::thread::sleep(Duration::from_millis(50));
     }
     set_worker_phase(&AT_PHASES, false);
-    sync_driver_compiler_priority(false);
+    driver_threads::sync(false);
     if let Some(h) = crate::host::host() {
         crate::host::apply_background_mode(h);
     }
@@ -2860,7 +2881,7 @@ fn progress(baseline: ProgressCounts) {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && !phases_pending(&LISTING, &WAITING) && since.elapsed() >= HOLD_EMPTY {
                     end_startup();
-                    sync_driver_compiler_priority(false);
+                    driver_threads::sync(false);
                     super::blobs::startup_drained();
                     tracing::info!(
                         made,
@@ -4127,218 +4148,6 @@ pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) 
     crate::host::background_thread(!bulk);
 }
 
-/// Opt-in driver shader compiler thread throttling (`LARP_THROTTLE_NV_COMPILER=1`).
-/// Disabled by default: lowering `"D3D Background Thread 0..N"` below `NORMAL`
-/// causes multi-second priority-inversion stalls whenever `larp-list-*` waits
-/// synchronously inside `CreateGraphicsPipelineState`.
-fn sync_driver_compiler_priority(bulk: bool) {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| {
-        std::env::var("LARP_THROTTLE_NV_COMPILER")
-            .is_ok_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("on"))
-    }) {
-        return;
-    }
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    {
-        use std::collections::HashMap;
-        use std::ffi::c_void;
-        use std::sync::atomic::AtomicU64;
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
-            Thread32Next,
-        };
-        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
-        use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, GetCurrentProcessId, OpenThread, SetThreadPriority,
-            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
-            THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
-        };
-
-        #[link(name = "ntdll", kind = "raw-dylib")]
-        unsafe extern "system" {
-            fn NtQueryInformationThread(
-                thread: *mut c_void,
-                class: u32,
-                info: *mut c_void,
-                len: u32,
-                ret_len: *mut u32,
-            ) -> i32;
-        }
-
-        #[link(name = "kernelbase", kind = "raw-dylib")]
-        unsafe extern "system" {
-            fn GetThreadDescription(thread: *mut c_void, description: *mut *mut u16) -> i32;
-        }
-
-        // Throttle periodic sweeps to at most once every 5s when the state didn't change.
-        static LAST_STATE: AtomicU8 = AtomicU8::new(u8::MAX);
-        static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
-        static LAST_CHANGED: AtomicUsize = AtomicUsize::new(0);
-        static START: OnceLock<Instant> = OnceLock::new();
-        let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
-        let want_state = u8::from(bulk);
-        let prev_state = LAST_STATE.load(Ordering::Relaxed);
-        let prev_ms = LAST_SWEEP_MS.load(Ordering::Relaxed);
-        if prev_state == want_state && now_ms.saturating_sub(prev_ms) < 5_000 {
-            return;
-        }
-        LAST_SWEEP_MS.store(now_ms, Ordering::Relaxed);
-        LAST_STATE.store(want_state, Ordering::Relaxed);
-
-        let module_range = |name: &std::ffi::CStr| -> Option<(usize, usize)> {
-            // SAFETY: querying module bounds in our own process.
-            unsafe {
-                let h = GetModuleHandleA(name.as_ptr().cast());
-                if h.is_null() {
-                    return None;
-                }
-                let mut mi: MODULEINFO = std::mem::zeroed();
-                if K32GetModuleInformation(
-                    GetCurrentProcess(),
-                    h,
-                    &mut mi,
-                    size_of::<MODULEINFO>() as u32,
-                ) == 0
-                {
-                    return None;
-                }
-                let base = mi.lpBaseOfDll as usize;
-                Some((base, base.saturating_add(mi.SizeOfImage as usize)))
-            }
-        };
-
-        let nvcomp = module_range(c"nvgpucomp64.dll");
-        let nvwgf = module_range(c"nvwgf2umx.dll");
-
-        // Enumerate all threads belonging to our own process via ToolHelp32.
-        let me = unsafe { GetCurrentProcessId() };
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return;
-        }
-        let mut tids: Vec<u32> = Vec::with_capacity(128);
-        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-        if unsafe { Thread32First(snap, &mut entry) } != 0 {
-            loop {
-                if entry.th32OwnerProcessID == me && entry.th32ThreadID != 0 {
-                    tids.push(entry.th32ThreadID);
-                }
-                entry.dwSize = size_of::<THREADENTRY32>() as u32;
-                if unsafe { Thread32Next(snap, &mut entry) } == 0 {
-                    break;
-                }
-            }
-        }
-        unsafe { CloseHandle(snap) };
-
-        // UTF-16 prefix for "D3D Background Thread" (D3D12Core.dll background shader compiler pool).
-        const D3D_BG_PREFIX: &[u16] = &[
-            b'D' as u16, b'3' as u16, b'D' as u16, b' ' as u16,
-            b'B' as u16, b'a' as u16, b'c' as u16, b'k' as u16,
-            b'g' as u16, b'r' as u16, b'o' as u16, b'u' as u16,
-            b'n' as u16, b'd' as u16, b' ' as u16, b'T' as u16,
-            b'h' as u16, b'r' as u16, b'e' as u16, b'a' as u16,
-            b'd' as u16,
-        ];
-
-        // Inspect thread descriptions ("D3D Background Thread *") and Win32 start addresses.
-        const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
-        let mut direct_targets: Vec<u32> = Vec::new();
-        let mut d3d_bg_count = 0usize;
-        let mut nvwgf_by_start: HashMap<usize, Vec<u32>> = HashMap::new();
-        for tid in tids {
-            // SAFETY: querying description and start address of a thread in our own process.
-            let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };
-            if h.is_null() {
-                continue;
-            }
-            let mut desc_ptr: *mut u16 = std::ptr::null_mut();
-            let mut matched_desc = false;
-            if unsafe { GetThreadDescription(h, &mut desc_ptr) } >= 0 && !desc_ptr.is_null() {
-                // SAFETY: GetThreadDescription returns a NUL-terminated UTF-16 string.
-                unsafe {
-                    let mut len = 0usize;
-                    while len < D3D_BG_PREFIX.len() && *desc_ptr.add(len) != 0 {
-                        len += 1;
-                    }
-                    if len == D3D_BG_PREFIX.len()
-                        && std::slice::from_raw_parts(desc_ptr, len) == D3D_BG_PREFIX
-                    {
-                        matched_desc = true;
-                    }
-                    LocalFree(desc_ptr.cast());
-                }
-            }
-            if matched_desc {
-                unsafe { CloseHandle(h) };
-                direct_targets.push(tid);
-                d3d_bg_count += 1;
-                continue;
-            }
-            let mut start_addr = 0usize;
-            let st = unsafe {
-                NtQueryInformationThread(
-                    h,
-                    THREAD_QUERY_SET_WIN32_START_ADDRESS,
-                    (&raw mut start_addr).cast(),
-                    size_of::<usize>() as u32,
-                    std::ptr::null_mut(),
-                )
-            };
-            unsafe { CloseHandle(h) };
-            if st < 0 || start_addr == 0 {
-                continue;
-            }
-            if nvcomp.is_some_and(|(lo, hi)| start_addr >= lo && start_addr < hi) {
-                direct_targets.push(tid);
-            } else if nvwgf.is_some_and(|(lo, hi)| start_addr >= lo && start_addr < hi) {
-                nvwgf_by_start.entry(start_addr).or_default().push(tid);
-            }
-        }
-        for (_addr, group) in nvwgf_by_start {
-            if group.len() >= 3 {
-                direct_targets.extend(group);
-            }
-        }
-        if direct_targets.is_empty() {
-            return;
-        }
-        static IN_WORLD_PRIO: OnceLock<i32> = OnceLock::new();
-        let in_world_prio = *IN_WORLD_PRIO.get_or_init(|| {
-            std::env::var("LARP_NV_COMPILER_PRIO")
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok())
-                .map(|p| p.clamp(-15, 0))
-                .unwrap_or(THREAD_PRIORITY_BELOW_NORMAL)
-        });
-        let target_prio = if bulk { THREAD_PRIORITY_NORMAL } else { in_world_prio };
-        let mut changed = 0usize;
-        for tid in direct_targets {
-            let h = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, tid) };
-            if !h.is_null() {
-                if unsafe { SetThreadPriority(h, target_prio) } != 0 {
-                    changed += 1;
-                }
-                unsafe { CloseHandle(h) };
-            }
-        }
-        let prev_changed = LAST_CHANGED.swap(changed, Ordering::Relaxed);
-        if changed > 0 && (prev_state != want_state || prev_changed != changed) {
-            tracing::info!(
-                threads = changed,
-                d3d_bg = d3d_bg_count,
-                bulk,
-                priority = target_prio,
-                "D3D12/NVIDIA driver shader compiler pool priority adjusted"
-            );
-        }
-    }
-}
-
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -4398,7 +4207,7 @@ fn spawn_worker(
                 let bulk = bulk_building();
                 sync_worker_priority(bulk, &mut current_bulk);
                 if !bulk {
-                    sync_driver_compiler_priority(false);
+                    driver_threads::sync(false);
                 }
                 let asked = Instant::now();
                 let Some(mut job) = next(i, &plan, warm_extra, &mut current_bulk) else {
@@ -5438,8 +5247,41 @@ mod tests {
         assert!(!prediction_room(ram, Some(card)));
         use PreloadNoDepthMode::*;
         assert_eq!(preload_floor_for(Auto, TIER_PREDICTED), Some(floor));
+        assert_eq!(
+            preload_floor_policy(Auto, TIER_NO_DEPTH_SHADOW, Some(15), true),
+            Some(4_831_838_208)
+        );
+        assert_eq!(
+            preload_floor_for_ram(Auto, TIER_DRAWN, Some(15)),
+            Some(PRELOAD_DRAWN_FLOOR_BYTES)
+        );
+        assert_eq!(
+            preload_floor_for_ram(Auto, TIER_NO_DEPTH_SHADOW, Some(31)),
+            Some(PRELOAD_UNSEEN_FLOOR_BYTES)
+        );
         for mode in [Off, Drawn, All, Force] {
             assert_eq!(preload_floor_for(mode, TIER_PREDICTED), None);
+        }
+    }
+
+    #[test]
+    fn small_host_preload_floor_only_changes_auto_unseen_and_checks_both_budgets() {
+        use PreloadNoDepthMode::*;
+        for balanced in [true, false] {
+            let floor = if balanced { 4_831_838_208 } else { 6 << 30 };
+            for ram in [Some(8), Some(15), Some(16), Some(17), Some(32), None] {
+                let expected = if ram.is_some_and(|g| g <= 16) { floor } else { 4 << 30 };
+                for tier in [TIER_PREDICTED, TIER_NO_DEPTH_SHADOW] {
+                    assert_eq!(preload_floor_policy(Auto, tier, ram, balanced), Some(expected));
+                }
+                assert_eq!(preload_floor_policy(Auto, TIER_DRAWN, ram, balanced), Some(2 << 30));
+                assert_eq!(preload_floor_policy(All, TIER_NO_DEPTH_SHADOW, ram, balanced), Some(4 << 30));
+                assert_eq!(preload_floor_policy(Drawn, TIER_NO_DEPTH_SHADOW, ram, balanced), None);
+                assert_eq!(preload_floor_policy(Force, TIER_NO_DEPTH_SHADOW, ram, balanced), Some(1536 << 20));
+            }
+            assert!(headroom_allows_preload(Some((floor, floor)), floor));
+            assert!(!headroom_allows_preload(Some((floor - 1, floor)), floor));
+            assert!(!headroom_allows_preload(Some((floor, floor - 1)), floor));
         }
     }
 

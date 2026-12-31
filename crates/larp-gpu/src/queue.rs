@@ -1468,6 +1468,9 @@ extern "system" fn present(
         }
     }
     let world = crate::draw::presented(total_draws);
+    if world {
+        crate::coldtargets::world_frame();
+    }
     crate::capture::frame_drew(frame, world);
     #[cfg(feature = "diagnostics")]
     if crate::capture::listed(frame) {

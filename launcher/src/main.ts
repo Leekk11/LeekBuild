@@ -6,6 +6,7 @@ import { dropdownTarget, installDropdowns } from './dropdown'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
+import { syncNativePanel } from './native'
 import { firstRunProcessChanged, runFirstRunAction } from './pages/first-run'
 import { editShortcut, setWindowPreference } from './pages/settings-launcher-rows'
 import {
@@ -524,17 +525,20 @@ async function refreshSetup(): Promise<void> {
 
 function handleProcessStatus(payload: DiagnosticStatus): void {
   const wasActive = !!state.process?.active
+  const stageChanged = state.process?.nativeStage !== payload.nativeStage
   state.process = payload
   if (state.tab === 'Mods' && wasActive !== state.process.active) renderPane()
   if (state.process.active && !wasActive) {
     resetLiveMetrics(state.process.kind)
     if (state.process.kind === 'shaders') beginPreparation()
   }
+  if (stageChanged && payload.active && payload.nativeStage) state.telemetry.startedAt = Date.now()
   const autoPlay = wasActive && !state.process.active && state.process.kind === 'shaders' && finishPreparation()
   // After finishPreparation, so the page sees whether shaders are now ready.
   if (state.tab === 'Benchmark' && wasActive !== state.process.active) renderPane()
   if (!state.process.active) {
     state.stopping = false
+    if (state.config.launch.engine === 'native') syncNativePanel(true)
     // Run an automatic runtime install that waited for the game to exit.
     if (wasActive) state.runtimeAuto?.settled()
     if (state.process.kind === 'shaders') {

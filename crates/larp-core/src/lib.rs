@@ -8,8 +8,12 @@
 pub mod config;
 pub mod logging;
 pub mod pad;
+pub mod phase;
 pub mod policy;
+#[cfg(windows)]
+pub mod process_threads;
 pub mod switch;
+pub mod thread_policy;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

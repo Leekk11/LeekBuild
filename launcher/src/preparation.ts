@@ -4,7 +4,7 @@ import { state } from './state'
 // Only a completed, non-legacy run for these inputs can establish readiness.
 function preparationPaths(): string {
   const { gameDir, larpExe, dataDir, cacheDir, shaderReplace } = state.config.paths
-  return JSON.stringify([gameDir, larpExe, dataDir, cacheDir, shaderReplace])
+  return JSON.stringify([gameDir, larpExe, dataDir, cacheDir, shaderReplace, state.config.launch.engine, state.config.launch.nomesh])
 }
 
 function preparationInputs(profile = state.config.launch.console): string {
@@ -53,7 +53,7 @@ function finishPreparation(): boolean {
   const { done, total } = state.shaderStats
   if (total != null && (!total || done == null || done < total)) return false
   if (inputs.paths !== preparationPaths()) return false
-  if (state.shaderStats.newlyTranslated != null) {
+  if (state.shaderStats.newlyTranslated != null || status.nativeStage) {
     preparedInputs = inputs.settings
     preparedProfiles.set(inputs.profile, inputs.settings)
   }

@@ -1,0 +1,3 @@
+# The Native pack recipe hashes its translator sources.
+*.rs text eol=lf
+*.ll text eol=lf

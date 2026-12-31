@@ -82,6 +82,14 @@ const pairChoices = (...values: string[]): [string, string][] => values.map(v =>
 
 export const launchFields: LaunchFieldMeta[] = [
   {
+    key: 'engine',
+    label: 'Rendering engine',
+    description: 'Classic uses your existing shaders. Native builds a separate shader pack on first launch.',
+    control: 'segmented',
+    // Separate keys from the upscaler's localized "Native" resolution.
+    choices: [['classic', 'Classic engine'], ['native', 'Native engine']],
+  },
+  {
     key: 'console',
     label: 'Console profile',
     description: 'Series S saves VRAM. Series X adds detail. PS5 Pro maxes visuals (12 GB+ VRAM).',
@@ -930,7 +938,7 @@ export const runtimeHighlights: Record<string, string> = {
 export const icons = {
   mods: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5.5h2.2a1.4 1.4 0 1 1 2.6 0H10v2.3a1.4 1.4 0 1 1 0 2.6V13H3V5.5Z"/></svg>`,
   setup: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 13.2 4v3.6c0 3.1-2.2 5.6-5.2 6.6-3-1-5.2-3.5-5.2-6.6V4L8 1.8Z"/><path d="m5.6 8 1.7 1.7 3.2-3.4"/></svg>`,
-  brand: `<svg viewBox="588 545 360 363" aria-hidden="true"><g fill="var(--accent, #ff7412)"><mask id="h5mini" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><path mask="url(#h5mini)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`,
+  brand: `<svg viewBox="0 0 256 256" aria-hidden="true"><rect x="12" y="12" width="232" height="232" rx="54" fill="var(--surface, #171a20)" stroke="var(--border-strong, #373f4d)" stroke-width="10"/><path fill="color-mix(in srgb, var(--accent, #8fbf6a) 74%, #000)" d="M108 136c0-36 8-68 27-93 7 25 9 53 3 81z"/><path fill="color-mix(in srgb, var(--accent, #8fbf6a) 74%, #000)" d="M122 146c30-2 62-12 89-34-25-6-53-4-79 10z"/><path fill="var(--accent, #8fbf6a)" d="M106 134c22-34 56-64 96-86-18 38-44 74-76 102z"/><path fill="var(--fg, #f3f4f0)" d="M60 176c-8 10-2 26 12 22 14-4 36-24 60-50-6-10-14-18-24-22-20 22-38 38-48 50z"/></svg>`,
   play: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.8a.6.6 0 0 1 .9-.52l8.1 4.8a.6.6 0 0 1 0 1.04l-8.1 4.8a.6.6 0 0 1-.9-.52V2.8Z"/></svg>`,
   stop: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.2"/></svg>`,
   shaders: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13.5 5.4v5.2L8 13.8 2.5 10.6V5.4L8 2.2Z"/><path d="M2.5 5.4 8 8.6l5.5-3.2M8 8.6v5.2"/></svg>`,

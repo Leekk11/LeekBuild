@@ -220,7 +220,7 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
         "upscaler_mode = native\nnickname = private-data\n",
     )
     .unwrap();
-    let exe = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
+    let exe = b"MZ...LEEK-BUILD-ID:123456789abc-20261212000000;";
     fs::write(&paths.larp_exe, exe).unwrap();
     let mut history = History::default();
     for (source, kind, path) in [
@@ -269,7 +269,7 @@ fn malformed_or_missing_inputs_produce_no_raw_errors_or_untrusted_settings() {
     let mut config = Config::default();
     config.launch.resolution = "secret".to_owned();
     config.paths.larp_exe = temp.path().join("secret.exe");
-    for bytes in [&b"malformed"[..], b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;VODKA-BUILD-ID:123456789abc-20261212000001;"] {
+    for bytes in [&b"malformed"[..], b"MZ...LEEK-BUILD-ID:123456789abc-20261212000000;LEEK-BUILD-ID:123456789abc-20261212000001;"] {
         fs::write(&config.paths.larp_exe, bytes).unwrap();
         assert_eq!(updater::installed_build_id(&config.paths.larp_exe), None);
     }

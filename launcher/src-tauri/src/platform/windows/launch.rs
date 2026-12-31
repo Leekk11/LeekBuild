@@ -24,8 +24,8 @@ impl LaunchContext {
     pub(crate) fn new(_: &mut Config, _: Kind) -> Result<Self> {
         Ok(Self)
     }
-    pub(crate) fn child(&self, c: &Config, root: &Path, _: Kind) -> Command {
-        let exe = if c.launch.nomesh {
+    pub(crate) fn child(&self, c: &Config, root: &Path, kind: Kind) -> Command {
+        let exe = if c.launch.nomesh && !crate::native::selected(c, kind) {
             root.join("leek_build_nomesh.exe")
         } else {
             c.paths.larp_exe.clone()

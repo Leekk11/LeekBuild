@@ -96,12 +96,15 @@ function renderAppearanceSection(): string {
 function fields(keys: string[], filtering = false): string {
   return `<div class="flat-rows">${keys.map(key => {
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''
+    if (key === 'smart_mip_stream' && settingValue(key) === 'default') return ''
     if (!filtering) {
       if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
       if (key === 'panel_scale' && !state.config.launch.perfOverlay) return ''
       if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
     }
     switch (key) {
+      case 'engine': return state.config.linux ? '' : '<div class="engine-choice">' + renderFieldByKey(key) +
+        '<div id="native-shaders" hidden></div></div>'
       case 'preset': return renderPresetRow()
       case 'console': return renderLaunchFieldRow(consoleField, renderConsoleProfileControl())
       case 'experimental': return renderSubviewLink('experimental')
@@ -170,7 +173,7 @@ export function renderSection(section: Section, filtering: boolean): string {
     }
     case 'graphics':
       // Presets sit above the list. Search still finds them as a row.
-      if (!filtering) return fields(['console']) +
+      if (!filtering) return fields(['engine', 'console']) +
         groups.graphics!.slice(1).map(([label, keys]) => group(label, fields(keys))).join('')
     // falls through
     default:

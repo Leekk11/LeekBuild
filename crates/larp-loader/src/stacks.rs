@@ -4,19 +4,17 @@
 
 use std::ffi::c_void;
 use std::io::Write;
+use std::os::windows::io::AsRawHandle;
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+    GetCurrentThreadId, GetThreadDescription, ResumeThread,
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
@@ -62,47 +60,17 @@ struct Aligned(CONTEXT);
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
-    // SAFETY: plain queries and a snapshot of this process's threads.
-    let (me, process, snapshot) = unsafe {
-        (
-            GetCurrentThreadId(),
-            GetCurrentProcessId(),
-            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
-        )
-    };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return;
-    }
-    let mut ids = Vec::new();
-    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
-    // SAFETY: `snapshot` is open; `entry` is sized.
-    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
-            ids.push(entry.th32ThreadID);
-        }
-        // SAFETY: as above.
-        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-    }
-    // SAFETY: we opened it.
-    unsafe { CloseHandle(snapshot) };
+    // SAFETY: a plain query of the calling thread.
+    let me = unsafe { GetCurrentThreadId() };
+    let mut threads = larp_core::process_threads::current(
+        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+    );
+    threads.retain(|(id, _)| *id != me);
     let mut stderr = std::io::stderr();
-    let _ = writeln!(stderr, "larp: stacks of {} threads", ids.len());
+    let _ = writeln!(stderr, "larp: stacks of {} threads", threads.len());
     let title = crate::threads::title_bounds();
-    for id in ids {
-        // SAFETY: opens a thread of our own process.
-        let thread = unsafe {
-            OpenThread(
-                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
-                0,
-                id,
-            )
-        };
-        if thread.is_null() {
-            continue;
-        }
+    for (id, owned) in threads {
+        let thread = owned.as_raw_handle();
         // SAFETY: zeroed is a valid CONTEXT.
         let mut context = Aligned(unsafe { std::mem::zeroed() });
         let (frames, (priority, base)) = frames_of(thread, &mut context);
@@ -121,8 +89,6 @@ pub fn dump_stacks() {
         for (i, pc) in frames.into_iter().enumerate() {
             let _ = writeln!(stderr, "    #{i:<2} {}", locate(pc as usize));
         }
-        // SAFETY: we opened it.
-        unsafe { CloseHandle(thread) };
     }
 }
 

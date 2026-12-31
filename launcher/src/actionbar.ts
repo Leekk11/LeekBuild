@@ -60,13 +60,17 @@ function statusText(): [string, string] {
   if (warning) return [warning, [t('System'), t('Health')].join(' → ')]
   const preset = graphicsPresets().find(matchesPreset)
   const parts = [preset ? t(preset.label) : t('Custom'), graphicsSummary()]
-  if (state.config.launch.nomesh) parts.unshift('NoMesh (RX 5000)')
+  if (state.config.launch.engine === 'native') parts.unshift('Native')
+  else if (state.config.launch.nomesh) parts.unshift('NoMesh (RX 5000)')
   return [t('Ready to play'), parts.join(listSeparator())]
 }
 
 function activityText(): string {
   if (state.stopping) return t('Stopping…')
   if (state.process?.active) {
+    if (state.process.nativeStage && state.process.nativeStage !== 'running') {
+      return state.process.nativeStage === 'pipelines' ? t('Preparing Native pipelines') : t('Preparing Native shaders')
+    }
     if (state.process.kind === 'profile') return t('NV Profile…')
     if (state.process.kind === 'shaders') return t('Preparing shaders')
     const start = state.telemetry.startedAt
@@ -107,7 +111,8 @@ function updateActionbar(): void {
   const main = el<HTMLButtonElement>('topbar-launch')
   if (!main) return
   const active = !!state.process?.active
-  const playing = active && state.process?.kind === 'play'
+  const startingNative = active && !!state.process?.nativeStage && state.process.nativeStage !== 'running'
+  const playing = active && state.process?.kind === 'play' && !startingNative
   const preparing = active && state.process?.kind === 'shaders'
   // The Play handler joins an automatic download. Manual installs own the files exclusively.
   const joining = state.starting && !!state.runtimeAuto?.active && !state.runtimeAuto.canceling
@@ -127,6 +132,7 @@ function updateActionbar(): void {
   more.classList.toggle('primary', !main.disabled)
   const nomeshBtn = el<HTMLButtonElement>('nomesh-toggle')
   if (nomeshBtn) {
+    nomeshBtn.hidden = state.config.launch.engine === 'native'
     const on = !!state.config.launch.nomesh
     const hw = state.hardware
     const recommended = !!hw && hw.arch === 'unknown' && /RX\s*5\d{3}|RX\s*[45]\d0|Vega|Radeon\s*VII|GTX\s*10\d{2}/i.test(hw.gpu ?? '')
@@ -146,7 +152,7 @@ function updateActionbar(): void {
   const now = el('launch-now')
   if (now) now.textContent = joining ? t('Play now') : shadersReady() ? t('Play') : t('Play now (may stutter)')
   el<HTMLButtonElement>('prepare-play')!.disabled = !!state.runtimeBusy || !!state.runtimeAuto?.active || blocked || active || !firstRunReady() || !pathsReady('shaders', state.pathStates)
-  el('shader-progress')!.hidden = !preparing
+  el('shader-progress')!.hidden = !(preparing || startingNative)
   el('play-after-label')!.hidden = !preparing
   const after = el<HTMLInputElement>('play-after')!
   after.checked = playWhenDone()

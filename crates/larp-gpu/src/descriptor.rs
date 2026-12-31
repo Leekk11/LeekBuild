@@ -917,14 +917,38 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
-fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
+fn shape_hash(shape: &Shape, fast: bool) -> u64 {
+    const fn mix(value: u64) -> u64 {
+        let h = value.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^ (h >> 29)
+    }
+    // A normalized resource starts with dimension, a zero word and its
+    // 64-bit alignment. Fold the first two rounds at compile time for the
+    // usual dimensions and default / 64 KiB alignment. Preserve every bit
+    // of the hash: setnames::recurring also uses it across frames.
+    const HEADER: [[u64; 8]; 2] = {
+        let mut table = [[0; 8]; 2];
+        let mut i = 0;
+        while i < 8 {
+            let first = mix(i as u64);
+            table[0][i] = mix(first);
+            table[1][i] = mix(first ^ (64 << 10));
+            i += 1;
+        }
+        table
+    };
     #[cfg(test)]
     HASH_CALLS.set(HASH_CALLS.get() + 1);
-    for pair in shape.1.chunks_exact(2).chain(shape.2.chunks_exact(2)) {
+    let first = u64::from(shape.0) ^ (u64::from(shape.1[0]) | (u64::from(shape.1[1]) << 32));
+    let alignment = u64::from(shape.1[2]) | (u64::from(shape.1[3]) << 32);
+    let mut h = if fast && first < 8 && matches!(alignment, 0 | 65536) {
+        HEADER[(alignment >> 16) as usize][first as usize]
+    } else {
+        mix(mix(first) ^ alignment)
+    };
+    for pair in shape.1[4..].chunks_exact(2).chain(shape.2.chunks_exact(2)) {
         let words = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
-        h = (h ^ words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+        h = mix(h ^ words);
     }
     h
 }
@@ -944,7 +968,7 @@ fn shape_tag(h: u64) -> u32 {
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
-fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
+fn shape_indexed(shape: &Shape, h: u64) -> Result<(u32, &'static Shape), usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
     const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
     let mask = (SHAPES * 2) - 1;
@@ -957,8 +981,8 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
         }
         if (entry & SHAPE_TAG_MASK) == tag {
             let n = (entry & SHAPE_INDEX_MASK) - 1;
-            if shape_at(n as usize) == Some(shape) {
-                return Ok(n);
+            if let Some(stored) = shape_at(n as usize) && stored == shape {
+                return Ok((n, stored));
             }
         }
         at = (at + 1) & mask;
@@ -984,19 +1008,67 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
-#[derive(Clone)]
-struct CachedShape {
+struct CachedShape<T> {
     hash: u64,
     number: u32,
-    shape: Shape,
+    shape: T,
+}
+
+type ShapeSet<T> = [Option<CachedShape<T>>; 2];
+
+// Only permanent shapes are cached. Their OnceLock pages never move or
+// recycle a slot, so the compact cache can keep the exact published shape
+// by reference. A hash match alone is never sufficient, even in TLS.
+enum ShapeNumbers {
+    Compact(Vec<ShapeSet<&'static Shape>>),
+    Owned(Vec<ShapeSet<Shape>>),
+}
+
+impl ShapeNumbers {
+    fn new(compact: bool) -> Self {
+        if compact { Self::Compact(Vec::new()) } else { Self::Owned(Vec::new()) }
+    }
+
+    #[inline]
+    fn lookup(&mut self, shape: &Shape, h: u64) -> Option<u32> {
+        #[inline]
+        fn find<T: std::borrow::Borrow<Shape>>(sets: &mut [ShapeSet<T>], shape: &Shape, h: u64) -> Option<u32> {
+            let ways = sets.get_mut((h as usize) & (SHAPE_NUMBERS_SETS - 1))?;
+            if let Some(c) = &ways[0] && c.hash == h && c.shape.borrow() == shape {
+                return Some(c.number);
+            }
+            if let Some(c) = &ways[1] && c.hash == h && c.shape.borrow() == shape {
+                let number = c.number;
+                ways.swap(0, 1);
+                return Some(number);
+            }
+            None
+        }
+        match self {
+            Self::Compact(sets) => find(sets, shape, h),
+            Self::Owned(sets) => find(sets, shape, h),
+        }
+    }
+
+    fn remember(&mut self, shape: &'static Shape, h: u64, n: u32) {
+        fn insert<T>(sets: &mut Vec<ShapeSet<T>>, shape: T, h: u64, n: u32) {
+            if sets.is_empty() {
+                sets.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
+            }
+            let ways = &mut sets[(h as usize) & (SHAPE_NUMBERS_SETS - 1)];
+            ways[1] = ways[0].take();
+            ways[0] = Some(CachedShape { hash: h, number: n, shape });
+        }
+        match self {
+            Self::Compact(sets) => insert(sets, shape, h, n),
+            Self::Owned(sets) => insert(sets, *shape, h, n),
+        }
+    }
 }
 
 thread_local! {
-    /// The numbers of the shapes the thread named last, 2-way set-associative
-    /// with full 64-bit hash tag check before comparing the 116-byte `Shape`:
-    /// slashes conflict misses and avoids full tuple compares on mismatch.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static SHAPE_NUMBERS: std::cell::RefCell<ShapeNumbers> =
+        std::cell::RefCell::new(ShapeNumbers::new(crate::cpu_opts::desc_shape_fast()));
 }
 
 #[cfg(test)]
@@ -1022,52 +1094,30 @@ fn shape_number(shape: Shape) -> Option<u32> {
 // Only append-only permanent numbers enter the cache. A hit also rules
 // out a ring name, without probing the global index.
 fn shape_lookup(shape: &Shape) -> ShapeFound {
-    let h = shape_hash(shape);
-    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
-    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        let ways = kept.get_mut(set)?;
-        if let Some(c) = &ways[0] && c.hash == h && c.shape == *shape {
-            return Some(c.number);
-        }
-        if let Some(c) = &ways[1] && c.hash == h && c.shape == *shape {
-            let number = c.number;
-            ways.swap(0, 1);
-            return Some(number);
-        }
-        None
+    let (h, known) = SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        let h = shape_hash(shape, matches!(kept, ShapeNumbers::Compact(_)));
+        (h, kept.lookup(shape, h))
     });
     if let Some(n) = known {
         #[cfg(feature = "diagnostics")]
         SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return ShapeFound::Number(n);
     }
-    let Ok(n) = shape_indexed(shape, h) else {
+    let Ok((n, stored)) = shape_indexed(shape, h) else {
         return ShapeFound::Unnumbered(h);
     };
     #[cfg(feature = "diagnostics")]
     SHAPES_NUMBERED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    cache_shape(*shape, h, n);
+    SHAPE_NUMBERS.with_borrow_mut(|kept| kept.remember(stored, h, n));
     ShapeFound::Number(n)
 }
 
 fn number_new_shape(shape: Shape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let n = VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
-    cache_shape(shape, h, n);
+    let (n, stored) = VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
+    SHAPE_NUMBERS.with_borrow_mut(|kept| kept.remember(stored, h, n));
     Some(n)
-}
-
-fn cache_shape(shape: Shape, h: u64, n: u32) {
-    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
-        }
-        let ways = &mut kept[set];
-        ways[1] = ways[0].take();
-        ways[0] = Some(CachedShape { hash: h, number: n, shape });
-    });
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -1202,7 +1252,7 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape, h: u64) -> Option<u32> {
+    fn shape(&mut self, shape: Shape, h: u64) -> Option<(u32, &'static Shape)> {
         // (Another thread may have numbered it since the caller looked.)
         let place = match shape_indexed(&shape, h) {
             Ok(n) => return Some(n),
@@ -1214,10 +1264,10 @@ impl Views {
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
-        let _ = page[at % SHAPE_PAGE].set(shape);
+        let stored = page[at % SHAPE_PAGE].get_or_init(|| shape);
         self.shapes += 1;
         SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
-        Some(at as u32)
+        Some((at as u32, stored))
     }
 
     // Publish only after insertion. Revoke before changing either the
@@ -3751,7 +3801,7 @@ mod placed_view_tests {
                         && setnames::enabled()
                     {
                         let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
-                        let hash = shape_hash(&shape);
+                        let hash = shape_hash(&shape, false);
                         if shape_indexed(&shape, hash).is_err()
                             && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
                             && !setnames::recurring(hash)
@@ -3863,12 +3913,85 @@ mod placed_view_tests {
         assert_eq!(words[1] >> KIND_SHIFT, PLACED);
         for cold in [true, false] {
             if cold {
-                SHAPE_NUMBERS.with_borrow_mut(Vec::clear);
+                SHAPE_NUMBERS.with_borrow_mut(|kept| *kept = ShapeNumbers::new(crate::cpu_opts::desc_shape_fast()));
             }
             HASH_CALLS.set(0);
             assert_eq!(words_for_placed_normalized(&view), words);
             assert_eq!(HASH_CALLS.get(), 1);
         }
+    }
+
+    #[test]
+    fn folded_shape_headers_preserve_all_hash_bits() {
+        let mut seed = 0xe8b6_b5bb_1912_414du64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+        for i in 0..32_768 {
+            let mut resource = std::array::from_fn(|_| random());
+            // Exercise all folded headers, nonzero padding, both halves
+            // of alignment, and arbitrary resource and descriptor words.
+            if i & 0x100 == 0 {
+                resource[0] = (i >> 1) & 15;
+                resource[1] = 0;
+                resource[2] = [0, 65536, 4096, u32::MAX][((i >> 5) & 3) as usize];
+                if i & 0x80 == 0 {
+                    resource[3] = 0;
+                }
+            }
+            let shape: Shape = (i & 1 != 0, resource, std::array::from_fn(|_| random()));
+            let mut expected = u64::from(shape.0);
+            for pair in shape.1.chunks_exact(2).chain(shape.2.chunks_exact(2)) {
+                let words = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+                expected = (expected ^ words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                expected ^= expected >> 29;
+            }
+            for fast in [false, true] {
+                assert_eq!(shape_hash(&shape, fast), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_shape_entries_match_owned_for_collisions_and_eviction() {
+        // Force four different contents through the very same hash, then mix
+        // in collisions on just the set bits. A tag-only hit is incorrect.
+        static SHAPES_HERE: [Shape; 4] = [
+            (false, [0; 14], [0; 14]),
+            (true, [0; 14], [0; 14]),
+            (false, [1; 14], [0; 14]),
+            (false, [0; 14], [1; 14]),
+        ];
+        let mut compact = ShapeNumbers::new(true);
+        let mut owned = ShapeNumbers::new(false);
+        let mut recent = Vec::new();
+        let mut x = 0x5f67_8c9a_24de_1357u64;
+        for step in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let number = (x & 3) as u32;
+            let shape = &SHAPES_HERE[number as usize];
+            let hash = if step < 10_000 { 0 } else { (x & 0xc) << 32 };
+            let key = (number, hash);
+            let hit = recent.iter().position(|&k| k == key);
+            for cache in [&mut compact, &mut owned] {
+                assert_eq!(cache.lookup(shape, hash), hit.map(|_| number));
+                if hit.is_none() {
+                    cache.remember(shape, hash, number);
+                }
+            }
+            if let Some(i) = hit {
+                recent.remove(i);
+            }
+            recent.insert(0, key);
+            recent.truncate(2);
+        }
+        assert!(size_of::<ShapeSet<&Shape>>() * 4 <= size_of::<ShapeSet<Shape>>());
+        assert!(size_of::<ShapeSet<&Shape>>() * SHAPE_NUMBERS_SETS <= 192 << 10);
     }
 
     #[test]

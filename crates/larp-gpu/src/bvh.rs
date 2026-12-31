@@ -32,21 +32,24 @@ pub(crate) fn hooked() -> bool {
     HOOKED.load(Ordering::Relaxed)
 }
 
-/// Reads a `T` of title memory at `at` (any title address); None if it is
-/// not readable. Uses VEH-protected in-place copy (`safecopy::copy_known`)
-/// first to avoid `ReadProcessMemory` kernel transitions on hot RT arena checks.
+/// # Safety
+/// No padding and all bit patterns valid, including a partial failed read.
+pub(crate) unsafe trait ReadWord: Copy + Default {}
+// SAFETY: integers and densely packed integer arrays satisfy both requirements.
+unsafe impl ReadWord for u32 {}
+unsafe impl ReadWord for u64 {}
+unsafe impl<const N: usize> ReadWord for [u32; N] where [u32; N]: Default {}
+
+/// Shared by arena checks, geometry descriptions and packed-index headers.
 #[inline]
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
+pub(crate) fn read<T: ReadWord>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
     let mut v = T::default();
-    // SAFETY: `v` is plain data of that many bytes; `copy_known` is VEH-guarded.
-    if crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>()) {
-        return Some(v);
-    }
+    // SAFETY: ReadWord permits overwriting any prefix of v's representation.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    read_records(at as *const u8, bytes).then_some(v)
 }
 
 /// The bytes of an index buffer in the console's packed format (DXGI
@@ -63,10 +66,12 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
-    packed_len_read(d0, d1, |records| read_records((ib + 12) as *const u8, records))
+    packed_len_read(d0, d1, |records| {
+        ib.checked_add(12).is_some_and(|at| read_records(at as *const u8, records))
+    })
 }
 
 /// [`packed_indices`] for header dwords `d0`, `d1`, its block records read
@@ -113,10 +118,30 @@ fn with_records_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     })
 }
 
-/// Reads the block records at `src` into `dst`: in place through the
-/// VEH-guarded copy first (as [`read`]), else through the kernel.
+/// Restrict the assembly reader to disjoint user-mode addresses. The first
+/// and last 64 KiB of the Windows x64 user-mode range are reserved. A hole
+/// in a plausible title range is handled by the copy routine's own VEH.
+#[inline]
+fn direct_read(at: usize, dst: usize, len: usize) -> bool {
+    const END: usize = 0x0000_7fff_ffff_0000;
+    at >= 0x10000 && len != 0 && at.abs_diff(dst) >= len && at.checked_add(len).is_some_and(|end| end <= END)
+}
+
+#[inline]
 fn read_records(src: *const u8, dst: &mut [u8]) -> bool {
-    read_records_with(src, dst, crate::safecopy::copy_known, |src, dst| crate::host::read_into(src, dst))
+    read_bytes(src, dst, crate::cpu_opts::rt_fast_read())
+}
+
+#[inline]
+fn read_bytes(src: *const u8, dst: &mut [u8], fast: bool) -> bool {
+    read_records_with(
+        src,
+        dst,
+        |src, out, len| {
+            fast && direct_read(src as usize, out as usize, len) && crate::safecopy::copy_known(src, out, len)
+        },
+        crate::host::read_rt_kernel,
+    )
 }
 
 /// [`read_records`] with its two readers: `in_place` first, then `kernel`
@@ -271,10 +296,10 @@ fn arena_entry(slot: u64) -> Option<(u64, u64)> {
         }
     }
     let vtable = read::<u64>(arena)?;
-    let entry = read::<u64>(vtable + slot).filter(|&f| f != 0)?;
+    let entry = read::<u64>(vtable.checked_add(slot)?).filter(|&f| f != 0)?;
     if slot == 0x48 || slot == 0xC0 {
-        let e48 = if slot == 0x48 { entry } else { read::<u64>(vtable + 0x48).unwrap_or(0) };
-        let ec0 = if slot == 0xC0 { entry } else { read::<u64>(vtable + 0xC0).unwrap_or(0) };
+        let e48 = if slot == 0x48 { entry } else { read::<u64>(vtable.checked_add(0x48)?).unwrap_or(0) };
+        let ec0 = if slot == 0xC0 { entry } else { read::<u64>(vtable.checked_add(0xC0)?).unwrap_or(0) };
         CACHED_48.store(e48, Ordering::Relaxed);
         CACHED_C0.store(ec0, Ordering::Relaxed);
         CACHED_ARENA.store(arena, Ordering::Release);
@@ -424,6 +449,63 @@ mod tests {
         r[0..4].copy_from_slice(&x.to_le_bytes());
         r[4..8].copy_from_slice(&y.to_le_bytes());
         r
+    }
+
+    #[test]
+    fn rt_read_requires_a_whole_disjoint_user_range() {
+        let end = 0x0000_7fff_ffff_0000;
+        assert!(!super::direct_read(0xffff, 0, 1));
+        assert!(super::direct_read(0x10000, 0, 1));
+        assert!(!super::direct_read(0x10000, 0, 0));
+        assert!(super::direct_read(end - 8, 0, 8));
+        assert!(!super::direct_read(end - 8, 0, 9));
+        assert!(!super::direct_read(usize::MAX - 1, 0, 8));
+        for (a, b) in [(0x10000, 0x10004), (0x10004, 0x10000)] {
+            assert!(!super::direct_read(a, b, 5));
+            assert!(super::direct_read(a, b, 4));
+        }
+        assert_eq!(super::read::<u64>(0), None);
+        assert_eq!(super::read::<u64>(u64::MAX - 1), None);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn rt_read_veh_and_kernel_agree_at_committed_protected_and_unmapped_edges() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: private reservation. Only the first page remains writable,
+        // the second has no access and the last has no committed backing.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            assert_eq!(VirtualAlloc(base.cast(), 2 * PAGE, MEM_COMMIT, PAGE_READWRITE), base.cast());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(base.add(PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old), 0);
+            std::ptr::write_bytes(base, 0x9d, PAGE);
+            let mut out = [0u8; 513];
+            for len in [1, 4, 8, 52, 128, 513] {
+                let valid = base.add(PAGE - len);
+                assert!(crate::safecopy::copy_known(valid, out.as_mut_ptr(), len));
+                for fast in [false, true] {
+                    out.fill(0);
+                    assert!(super::read_bytes(valid, &mut out[..len], fast));
+                    assert_eq!(&out[..len], &vec![0x9d; len]);
+                    assert!(out[len..].iter().all(|&b| b == 0));
+                }
+                for bad in [valid.add(1), base.add(PAGE), base.add(2 * PAGE)] {
+                    assert!(!crate::safecopy::copy_known(bad, out.as_mut_ptr(), len));
+                    for fast in [false, true] {
+                        assert!(!super::read_bytes(bad, &mut out[..len], fast));
+                    }
+                }
+            }
+            assert_eq!(super::read::<u64>(base.add(PAGE - 7) as u64), None);
+            assert_eq!(super::read::<[u32; 2]>(base.add(PAGE - 8) as u64), Some([0x9d9d9d9d; 2]));
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
     }
 
     /// Within the old 4096-record window the length is what it was.

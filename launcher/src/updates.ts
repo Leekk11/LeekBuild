@@ -9,6 +9,7 @@ import { esc } from './ui'
 let updateDismissed = false
 
 function updateMenu(): string {
+  if (state.boot.platform?.updateMode === 'offline') return '<span class="rail-update-btn">' + tx('Offline build · Auto-updates disabled') + '</span>'
   return `<button type="button" class="rail-update-btn" id="rail-update-btn" popovertarget="update-menu"
       aria-label="${tx('Leek Build version')}"></button>
     <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('Leek Build version')}">
@@ -102,6 +103,7 @@ function dismissUpdate(): void {
 }
 
 async function checkForUpdates(manual: boolean): Promise<void> {
+  if (state.boot.platform?.updateMode === 'offline') return
   if (state.updateChecking || state.updateInstalling) return
   state.updateChecking = true
   drawUpdateUi()

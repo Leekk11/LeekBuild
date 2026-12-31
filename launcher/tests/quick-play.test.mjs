@@ -19,7 +19,7 @@ async function open(startupStatus, duringLoad = []) {
     async invoke(name) {
       assert.equal(name, 'bootstrap')
       assert.ok(listeners.has('process-status'))
-      return { config: { paths: {} }, definitions: [], configPath: 'private-config-path', startupStatus }
+      return { config: { paths: {}, launch: { engine: 'classic' } }, definitions: [], configPath: 'private-config-path', startupStatus }
     },
     async setLanguage() {
       for (const payload of duringLoad) listeners.get('process-status')({ payload })

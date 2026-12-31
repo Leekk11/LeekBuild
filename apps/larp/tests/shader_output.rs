@@ -28,21 +28,63 @@ fn staging_refreshes_its_own_files_but_preserves_custom_packs() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn cargo_binary_finds_compiled_replacements_without_an_override() {
-    let exe = Path::new(env!("CARGO_BIN_EXE_vodka"));
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let result = Command::new(exe)
-        .env_remove("LARP_SHADER_REPLACE")
-        .arg("translate")
-        .arg(root.join("tests"))
-        .output()
+// The loader caches its first read, so give each case a fresh test process.
+// Run the harness beside the Cargo binary to exercise real folder discovery
+// without launching the application. The build may use any CARGO_TARGET_DIR.
+fn probe(dir: Option<&Path>) -> String {
+    let bin = Path::new(env!("CARGO_BIN_EXE_leek_build"))
+        .parent()
         .unwrap();
+    let kind = if dir.is_some() { "custom" } else { "default" };
+    let child = bin.join(format!(
+        "shader-probe-{}-{kind}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    fs::hard_link(std::env::current_exe().unwrap(), &child).unwrap();
+    let mut cmd = Command::new(&child);
+    cmd.args([
+        "--exact",
+        "cargo_profile_reads_compiled_replacements",
+        "--nocapture",
+    ])
+    .env("SHADER_OUTPUT_PROBE", "1")
+    .env("LARP_LOG", "info")
+    .env("NO_COLOR", "1")
+    .env_remove("LARP_LOG_FILE")
+    .env_remove("LARP_SHADER_REPLACE");
+    if let Some(dir) = dir {
+        cmd.env("LARP_SHADER_REPLACE", dir);
+    }
+    let output = cmd.output();
+    fs::remove_file(child).unwrap();
+    let output = output.unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    let out = String::from_utf8_lossy(&output.stdout);
     assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+        output.status.success() && out.contains("1 passed"),
+        "{out}\n{log}"
     );
+    assert!(log.contains("shader replacements: folder read"), "{log}");
+    log.into_owned()
+}
+
+#[test]
+fn cargo_profile_reads_compiled_replacements() {
+    let exe = Path::new(env!("CARGO_BIN_EXE_leek_build"));
+    if std::env::var_os("SHADER_OUTPUT_PROBE").is_some() {
+        let child = std::env::current_exe().unwrap();
+        assert_eq!(
+            fs::canonicalize(child.parent().unwrap()).unwrap(),
+            fs::canonicalize(exe.parent().unwrap()).unwrap()
+        );
+        larp_core::logging::init();
+        larp_gpu::shader_replace::open().unwrap();
+        larp_core::logging::shutdown();
+        return;
+    }
+    probe(None);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
     let repo = root.ancestors().nth(2).unwrap();
     let compiled = repo.join("target/shader-replace");
@@ -78,29 +120,35 @@ fn incomplete_promoted_replacement_falls_back_to_translation() {
     // The loader reads its folder once per process. Exercise the same compiled
     // shader with an old updater's file set, then each partial and complete set.
     let check = |complete: bool| {
-        let result = Command::new(env!("CARGO_BIN_EXE_vodka"))
-            .env("LARP_SHADER_REPLACE", &dir)
-            .env("LARP_LOG", "info")
-            .env("NO_COLOR", "1")
-            .env_remove("LARP_LOG_FILE")
-            .arg("translate")
-            .arg(root.join("tests"))
-            .output()
+        let log = probe(Some(&dir));
+        let summary = log
+            .lines()
+            .find(|line| line.contains("shader replacements: folder read"))
             .unwrap();
-        let log = String::from_utf8_lossy(&result.stderr);
-        assert!(result.status.success(), "{log}");
-        let summary = log.lines().find(|line| line.contains("shader replacements: folder read")).unwrap();
         if complete {
-            assert!(summary.contains("usable=1 ") && summary.contains("refused=0"), "{log}");
+            assert!(
+                summary.contains("usable=1 ") && summary.contains("refused=0"),
+                "{log}"
+            );
         } else {
-            assert!(summary.contains("usable=0 ") && summary.contains("refused=1"), "{log}");
-            assert!(log.contains("VODKA-Setup.exe") && log.contains("vodka-win64.zip"), "{log}");
+            assert!(
+                summary.contains("usable=0 ") && summary.contains("refused=1"),
+                "{log}"
+            );
+            assert!(
+                log.contains("VODKA-Setup.exe") && log.contains("vodka-win64.zip"),
+                "{log}"
+            );
         }
     };
     check(false);
     let sidecars = ["cbvs", "srvs", "tsrvs", "tuavs"];
     for ext in sidecars {
-        fs::copy(source.join(name).with_extension(ext), shader.with_extension(ext)).unwrap();
+        fs::copy(
+            source.join(name).with_extension(ext),
+            shader.with_extension(ext),
+        )
+        .unwrap();
     }
     for ext in sidecars {
         let path = shader.with_extension(ext);

@@ -421,6 +421,27 @@ pub(crate) fn key(diff: Option<PathBuf>, require_equal: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_key_diff_matches_checked_in_translation_table() {
+        use clap::Parser;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/larp-shader/translation");
+        let cli = crate::Cli::try_parse_from([
+            "leek_build",
+            "shader-key",
+            "--diff",
+            dir.to_str().unwrap(),
+            "--require-equal",
+        ])
+        .unwrap();
+        let crate::Command::ShaderKey { diff, require_equal } = cli.command else {
+            unreachable!()
+        };
+        assert!(require_equal && diff.is_some());
+        key(diff, require_equal).unwrap();
+    }
+
     fn rows() -> String {
         let id = "12".repeat(32);
         ["base", "quad", "base-lean", "quad-lean"]

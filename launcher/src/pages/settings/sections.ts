@@ -10,8 +10,8 @@ export const parents: Partial<Record<SettingsTab, SettingsTab>> = {
 export type Group = [string, string[]]
 export const groups: Partial<Record<SettingsTab, Group[]>> = {
   graphics: [
-    ['Preset', ['preset', 'console']],
-    ['Image quality', ['upscaler', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction']],
+    ['Preset', ['preset', 'engine', 'console']],
+    ['Image quality', ['upscaler', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction', 'rr_raw']],
     ['Frame generation', ['frame_generation', 'frame_generator', 'useMfgUnlocker']],
     ['Input delay', ['reflex', 'frame_warp']],
     ['Detail', ['texture_detail', 'texture_sharpness', 'anisotropic_filtering', 'full_reflections', 'draw_scale', 'crowd_density', 'traffic_density']],
@@ -41,7 +41,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
   ],
   advanced: [
     ['Rendering', ['dlssPreset', 'dlssInt8', 'frame_warp_reach', 'scaling_mode', 'taa', 'motion_blur_scale', 'motion_blur_limit']],
-    ['Performance', ['asyncCompute', 'smartMipStream', 'inlineBindV2', 'skipTaskYield', 'dynamicBlocks', 'subrenderBalance', 'subrenderWorkers', 'prepareMode', 'lazyPipelines', 'hitchDetail', 'gpuCrashDiagnostics']],
+    ['Performance', ['asyncCompute', 'smartMipStream', 'smart_mip_stream', 'inlineBindV2', 'skipTaskYield', 'dynamicBlocks', 'subrenderBalance', 'subrenderWorkers', 'prepareMode', 'lazyPipelines', 'hitchDetail', 'gpuCrashDiagnostics']],
     ['Memory', ['lazyCommit', 'copySlabTrim', 'cardBudget', 'streamBudget', 'keptMipsMb', 'mipBias', 'dstorageCacheGb']],
     ['Presentation', ['allowTearing', 'sync_interval']],
     ['Overrides', ['experimental', 'shaderCacheReset', 'mfgUnlocker', 'shaderReplace', 'driverProfile']],

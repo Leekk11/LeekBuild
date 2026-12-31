@@ -12,9 +12,10 @@
 //! can keep each buffer's peak allocation in VRAM. Over a long session,
 //! heavy lists eventually grow every allocator in the pool. Release an
 //! idle allocator after [`RETIRE_AFTER_WINE`] resets to return that memory,
-//! at most once per frame. Native Windows keeps allocators indefinitely.
+//! at most once per frame. Native Windows has no age-based retirement.
 //! `LARP_ALLOCATOR_RESETS` overrides either default, with zero disabling
-//! retirement.
+//! retirement by age. Separately, `LARP_ALLOCATOR_POOL_OPT` caps idle
+//! inventory and passes a reusable allocator directly across a frame turn.
 //!
 //! So an allocator is taken by a thread for the frame (`crate::queue`'s
 //! presents) it is taken in, and every list that thread opens in that frame
@@ -92,6 +93,9 @@ struct State {
     /// Leases out: lists recorded from it since its reset whose recording
     /// is not done with.
     leases: u32,
+    /// Issued since Reset, including leases already returned. The driver
+    /// keeps peak backing storage, which D3D12 does not report in bytes.
+    lists_since_reset: u32,
     /// In a thread's or the carriers' allocators for the frame ([`Taken`]):
     /// lists may still be opened on it.
     taken: bool,
@@ -130,8 +134,9 @@ impl Drop for Lease {
         }
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
+            let lists = std::mem::take(&mut state.lists_since_reset);
             drop(state);
-            free(self.pooled.clone());
+            free(self.pooled.clone(), lists);
         }
     }
 }
@@ -144,6 +149,8 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 struct Home {
     /// Reset, with no list recorded from them, by kind.
     free: Mutex<[Vec<Arc<Pooled>>; 3]>,
+    /// Returned to the driver at the idle or list limit, not by age.
+    trimmed: AtomicU64,
     /// The carriers' for the frame. Never held over an allocator's making or
     /// reset. A [`State`] may be locked under it, never the other way round.
     carriers: Mutex<Taken>,
@@ -151,7 +158,11 @@ struct Home {
 
 impl Home {
     const fn new() -> Self {
-        Home { free: Mutex::new([const { Vec::new() }; 3]), carriers: Mutex::new(Taken::at(0)) }
+        Home {
+            free: Mutex::new([const { Vec::new() }; 3]),
+            trimmed: AtomicU64::new(0),
+            carriers: Mutex::new(Taken::at(0)),
+        }
     }
 
     fn free(&self) -> MutexGuard<'_, [Vec<Arc<Pooled>>; 3]> {
@@ -201,7 +212,7 @@ fn retires(pooled: &Pooled) -> bool {
     if after == 0 {
         return false;
     }
-    // Only free() can reach this allocator here. A due allocator that
+    // Only the reset owner can reach this allocator here. A due allocator that
     // misses this frame's slot stays due without growing the counter.
     let resets = pooled.resets.load(Relaxed);
     if resets < after {
@@ -211,16 +222,101 @@ fn retires(pooled: &Pooled) -> bool {
     claim_retirement(&RETIRED_AT, crate::queue::presented())
 }
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse,
-/// or lets it go where it is due ([`retires`]).
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>) {
-    if retires(&pooled) {
+// One device-wide limit, not a fresh allowance for each queue and worker.
+// There is no byte-size query for ID3D12CommandAllocator. Limit the number
+// of idle objects and reject outsize recordings before keeping them. Never
+// pre-create allocators, trim a live lease or sample DXGI on this path.
+const SPIKE_LISTS: u32 = 512;
+const FREE_CAP: usize = 96;
+
+#[derive(Clone, Copy)]
+struct PoolLimits {
+    lists: u32,
+    idle: usize,
+}
+
+impl PoolLimits {
+    fn for_host(enabled: bool, pressure: bool) -> Self {
+        if !enabled {
+            Self { lists: u32::MAX, idle: usize::MAX }
+        } else if pressure {
+            Self { lists: 64, idle: 24 }
+        } else {
+            Self { lists: SPIKE_LISTS, idle: FREE_CAP }
+        }
+    }
+
+    #[inline]
+    fn current() -> Self {
+        let enabled = crate::cpu_opts::allocator_pool_opt();
+        Self::for_host(enabled, enabled && (crate::heaps::low_ram() || crate::cardmem::pressure_level() >= 3))
+    }
+}
+
+/// Release excess outside the lock. A small queue can displace one idle
+/// object of a larger queue so a burst of copies cannot starve direct
+/// recording. On a pressure transition shed one existing object per return.
+fn retain_idle<T>(pool: &mut [Vec<T>; 3], kind: usize, item: T, cap: usize) -> [Option<T>; 2] {
+    let used = pool.iter().map(Vec::len).sum::<usize>();
+    if used < cap {
+        pool[kind].push(item);
+        return [None, None];
+    }
+    let largest = (0..pool.len()).max_by_key(|&i| pool[i].len()).unwrap();
+    if used > cap {
+        return [Some(item), pool[largest].pop()];
+    }
+    if pool[largest].len() > pool[kind].len() + 1 {
+        let old = pool[largest].pop();
+        pool[kind].push(item);
+        [old, None]
+    } else {
+        [Some(item), None]
+    }
+}
+
+/// Direct handoffs can leave the same idle inventory untouched indefinitely.
+/// During pressure, release at most two additional idle allocators per frame,
+/// outside the pool lock. Never wait on a recording thread to do housekeeping.
+pub(crate) fn trim_idle() {
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let cap = PoolLimits::current().idle;
+    if cap >= FREE_CAP || !claim_retirement(&LAST, crate::queue::presented()) {
+        return;
+    }
+    let Ok(mut pool) = HOME.free.try_lock() else { return };
+    let released = take_excess(&mut pool, cap);
+    drop(pool);
+    let count = released.iter().flatten().count();
+    if count != 0 {
+        HOME.trimmed.fetch_add(count as u64, Relaxed);
+    }
+}
+
+fn take_excess<T>(pool: &mut [Vec<T>; 3], cap: usize) -> [Option<T>; 2] {
+    let mut excess = pool.iter().map(Vec::len).sum::<usize>().saturating_sub(cap);
+    std::array::from_fn(|_| {
+        if excess == 0 {
+            return None;
+        }
+        excess -= 1;
+        pool.iter_mut().max_by_key(|items| items.len()).and_then(Vec::pop)
+    })
+}
+
+/// The final lease and old owner have both let go. Only this caller can
+/// reach the allocator until it is passed to a new owner or to the pool.
+fn reset_for_reuse(pooled: &Pooled, lists: u32, limits: PoolLimits) -> bool {
+    if retires(pooled) {
         // Every list recorded from it has landed (no lease is out), which is
         // all D3D12 asks before an allocator's release. The last reference
         // goes with `pooled` here or with the lease that called.
         COUNTS[RETIRED].fetch_add(1, Relaxed);
-        return;
+        return false;
+    }
+    if lists > limits.lists {
+        pooled.home.trimmed.fetch_add(1, Relaxed);
+        return false;
     }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
@@ -228,9 +324,20 @@ fn free(pooled: Arc<Pooled>) {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
+    true
+}
+
+fn free(pooled: Arc<Pooled>, lists: u32) {
+    let limits = PoolLimits::current();
+    if !reset_for_reuse(&pooled, lists, limits) {
+        return;
+    }
     let kind = pooled.kind;
     let home = pooled.home;
-    home.free()[kind].push(pooled);
+    let excess = retain_idle(&mut home.free(), kind, pooled, limits.idle);
+    if excess[0].is_some() {
+        home.trimmed.fetch_add(1 + u64::from(excess[1].is_some()), Relaxed);
+    }
 }
 
 /// The allocators of a thread, or of the carriers, for the frame, by kind.
@@ -257,6 +364,76 @@ mod tests {
         assert_eq!(retirement_limit(Some(" 0 "), true), 0);
         assert_eq!(retirement_limit(Some("12"), false), 12);
         assert_eq!(retirement_limit(Some("invalid"), true), 600);
+    }
+
+    #[test]
+    fn idle_limit_is_shared_by_all_kinds_and_recycles_across_bursts() {
+        let normal = PoolLimits::for_host(true, false);
+        let tight = PoolLimits::for_host(true, true);
+        let legacy = PoolLimits::for_host(false, true);
+        assert_eq!((normal.lists, normal.idle), (512, 96));
+        assert_eq!((tight.lists, tight.idle), (64, 24));
+        assert_eq!((legacy.lists, legacy.idle), (u32::MAX, usize::MAX));
+        let mut pool = [const { Vec::new() }; 3];
+        let mut made = 0;
+        let mut released = 0;
+        for _ in 0..256 {
+            let mut issued = Vec::new();
+            for i in 0..normal.idle {
+                let kind = i % 3;
+                let item = pool[kind].pop().unwrap_or_else(|| {
+                    made += 1;
+                    made
+                });
+                issued.push((kind, item));
+            }
+            for (kind, item) in issued {
+                assert_eq!(retain_idle(&mut pool, kind, item, normal.idle), [None, None]);
+            }
+        }
+        assert_eq!(made, normal.idle);
+        // Overflow and changing pressure never duplicate or lose an object.
+        for i in 0..10_000 {
+            let cap = if i < 2_000 || i >= 7_000 { normal.idle } else { tight.idle };
+            let before = pool.iter().map(Vec::len).sum::<usize>();
+            made += 1;
+            released += retain_idle(&mut pool, (i / 287) % 3, made, cap).into_iter().flatten().count();
+            let idle = pool.iter().map(Vec::len).sum::<usize>();
+            assert_eq!(idle + released, made);
+            assert!(idle <= normal.idle);
+            assert!(idle <= cap || idle < before);
+        }
+        assert_eq!(pool.iter().flatten().collect::<std::collections::HashSet<_>>().len(), normal.idle);
+    }
+
+    #[test]
+    fn pressure_drains_idle_spikes_even_when_every_writer_hands_off_directly() {
+        let mut pool = [(0..80).collect::<Vec<_>>(), (80..95).collect(), vec![95]];
+        let tight = PoolLimits::for_host(true, true).idle;
+        let mut retired = Vec::new();
+        assert_eq!(take_excess(&mut pool, FREE_CAP), [None, None]);
+        assert_eq!(take_excess(&mut pool, usize::MAX), [None, None]);
+        for _ in 0..36 {
+            let removed = take_excess(&mut pool, tight);
+            assert!(removed.iter().all(Option::is_some));
+            retired.extend(removed.into_iter().flatten());
+        }
+        assert_eq!(pool.iter().map(Vec::len).sum::<usize>(), tight);
+        assert_eq!(pool[COMPUTE], [95]);
+        assert_eq!(take_excess(&mut pool, tight), [None, None]);
+        retired.extend(pool.into_iter().flatten());
+        retired.sort_unstable();
+        assert_eq!(retired, (0..FREE_CAP).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_full_copy_pool_cannot_starve_direct_or_compute_lists() {
+        let mut pool = [vec![], (0..FREE_CAP).collect(), vec![]];
+        assert_eq!(retain_idle(&mut pool, DIRECT, 100, FREE_CAP), [Some(95), None]);
+        assert_eq!(retain_idle(&mut pool, COMPUTE, 101, FREE_CAP), [Some(94), None]);
+        assert_eq!(pool[DIRECT], [100]);
+        assert_eq!(pool[COMPUTE], [101]);
+        assert_eq!(pool.iter().map(Vec::len).sum::<usize>(), FREE_CAP);
     }
 
     #[test]
@@ -401,6 +578,44 @@ mod tests {
             let free = std::mem::take(&mut *self.home.free());
             drop(free);
         }
+    }
+
+    #[test]
+    fn last_idle_carrier_can_pass_to_the_next_frame_without_a_new_allocation() {
+        let b = bench!();
+        let first = b.open(1);
+        let owner = Arc::downgrade(first.pooled());
+        drop(first.close().unwrap());
+        assert_eq!(b.kept(), 0);
+        let next = b.open(2);
+        let reused = owner.as_ptr() == Arc::as_ptr(next.pooled());
+        assert_eq!(reused, crate::cpu_opts::allocator_pool_opt());
+        assert_eq!(lock(next.pooled()).lists_since_reset, 1);
+        assert_eq!(b.kept(), usize::from(!reused));
+        drop(next.close().unwrap());
+        b.end(2);
+        assert_eq!(b.kept(), 1 + usize::from(!reused));
+    }
+
+    #[test]
+    fn spike_accounting_waits_for_the_final_lease_and_counts_already_closed_lists() {
+        let b = bench!();
+        let limit = PoolLimits::current().lists.min(SPIKE_LISTS);
+        for _ in 0..limit {
+            drop(Lease { pooled: b.claim(1), recording: AtomicBool::new(true) });
+        }
+        let last = Lease { pooled: b.claim(1), recording: AtomicBool::new(true) };
+        let weak = Arc::downgrade(&last.pooled);
+        last.closed();
+        b.end(1);
+        b.assert_leased(&weak);
+        assert_eq!(lock(&last.pooled).lists_since_reset, limit + 1);
+        assert_eq!(b.home.trimmed.load(Relaxed), 0);
+        drop(last);
+        let trimmed = crate::cpu_opts::allocator_pool_opt();
+        assert_eq!(weak.upgrade().is_none(), trimmed);
+        assert_eq!(b.home.trimmed.load(Relaxed), u64::from(trimmed));
+        assert_eq!(b.kept(), usize::from(!trimmed));
     }
 
     #[test]
@@ -616,7 +831,8 @@ mod tests {
     }
 
     /// Carriers opened, recorded, closed, sent and landed by threads that pass
-    /// them on, over many frames: at the end every allocator made is back once.
+    /// them on over many frames. Every allocator comes back exactly once,
+    /// either in the pool or released at the configured ceiling.
     #[test]
     fn carriers_passed_between_threads_leak_no_allocator() {
         let b = bench!();
@@ -669,7 +885,10 @@ mod tests {
         assert!(landing.landed().is_empty());
         b.end(FRAMES);
         let kept = b.home.free();
-        assert_eq!(kept[DIRECT].len(), made.load(Relaxed) as usize);
+        assert_eq!(kept[DIRECT].len() as u64 + b.home.trimmed.load(Relaxed), u64::from(made.load(Relaxed)));
+        if crate::cpu_opts::allocator_pool_opt() {
+            assert!(kept[DIRECT].len() <= FREE_CAP);
+        }
         let mut seen = std::collections::HashSet::new();
         for p in &kept[DIRECT] {
             assert!(seen.insert(Arc::as_ptr(p)), "given back twice");
@@ -796,24 +1015,38 @@ impl Taken {
     }
 
     /// The frame moved on (or the thread ends): its allocators take no
-    /// more lists, and those with no lease out are reset.
-    fn let_go(&mut self) {
+    /// more lists, and those with no lease out are reset. If a caller is
+    /// about to open another list, pass one matching allocator directly
+    /// without a push and pop under the shared pool mutex.
+    fn let_go(&mut self, next: Option<usize>) -> Option<Arc<Pooled>> {
+        let mut reuse = None;
         for kind in &mut self.by_kind {
             drain_preserving_capacity(kind, |pooled| {
                 let mut state = lock(&pooled);
-                state.taken = false;
-                if state.leases == 0 {
-                    drop(state);
-                    free(pooled);
+                if state.leases != 0 {
+                    state.taken = false;
+                    return;
+                }
+                let pass = next == Some(pooled.kind) && reuse.is_none();
+                state.taken = pass;
+                let lists = std::mem::take(&mut state.lists_since_reset);
+                drop(state);
+                if pass {
+                    if reset_for_reuse(&pooled, lists, PoolLimits::current()) {
+                        reuse = Some(pooled);
+                    }
+                } else {
+                    free(pooled, lists);
                 }
             });
         }
+        reuse
     }
 }
 
 impl Drop for Taken {
     fn drop(&mut self) {
-        self.let_go();
+        let _ = self.let_go(None);
     }
 }
 
@@ -833,7 +1066,10 @@ fn open_with<T>(
         .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
             let mut taken = taken.borrow_mut();
             if taken.frame != frame {
-                taken.let_go();
+                let next = crate::cpu_opts::allocator_pool_opt().then_some(kind);
+                if let Some(pooled) = taken.let_go(next) {
+                    taken.by_kind[kind].push(pooled);
+                }
                 taken.frame = frame;
             }
             match taken.claimed(kind, frame) {
@@ -873,6 +1109,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     }
     let mut state = lock(pooled);
     state.leases += 1;
+    state.lists_since_reset = state.lists_since_reset.saturating_add(1);
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);
@@ -1162,18 +1399,25 @@ fn carriers_claim(
     make: impl FnOnce() -> windows::core::Result<ID3D12CommandAllocator>,
 ) -> windows::core::Result<Arc<Pooled>> {
     let carriers = || home.carriers.lock().unwrap_or_else(|e| e.into_inner());
-    let (found, _past) = {
+    let (found, mut past) = {
         let mut now = carriers();
         // A thread that read the frame before another moved it on does not
         // move it back.
         let past = (frame > now.frame).then(|| std::mem::replace(&mut *now, Taken::at(frame)));
         (now.claimed(kind, now.frame), past)
     };
-    // (`_past` lets the earlier frame's go here, with the lock given up.)
     if let Some(found) = found {
         return Ok(found);
     }
-    let pooled = take_from(home, kind, true, make)?;
+    // Do the reset outside the carriers' lock. On the old path the previous
+    // frame's allocators do not reach the pool until after take_from.
+    let next = past.as_mut().and_then(|past| {
+        if crate::cpu_opts::allocator_pool_opt() { past.let_go(Some(kind)) } else { None }
+    });
+    let pooled = match next {
+        Some(pooled) => pooled,
+        None => take_from(home, kind, true, make)?,
+    };
     claim(&pooled, frame);
     carriers().by_kind[kind].push(pooled.clone());
     Ok(pooled)
@@ -1267,7 +1511,7 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free, {} released for their age since the start; host lists not sent as \
+         {} alive, {free} of them reset and free, {} released for age, {} trimmed since the start; host lists not sent as \
          they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
@@ -1275,6 +1519,7 @@ pub(crate) fn log(frames: f64) {
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
         COUNTS[RETIRED].load(Relaxed),
+        HOME.trimmed.load(Relaxed),
         skipped as f64 / frames,
     );
 }

@@ -1,7 +1,7 @@
 [package]
 name = "larp"
 description = "Leek Build - Run an Xbox Series title natively on Windows"
-version = "1.2.0"
+version = "1.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -18,6 +18,7 @@ larp-loader.workspace = true
 larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
+larp-recomp = { path = "../../crates/larp-recomp" }
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
 # mimalloc 0.1.52 / libmimalloc-sys 0.1.49 as published, with `mi_tld_free` from mimalloc v3.4.0:
@@ -35,6 +36,32 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
 tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Separate shader translator and pack maker. Keep Classic's root manifest and cache key unchanged.
+larp-pack = { path = "../../crates/larp-pack" }
+larp-modman = { path = "../../crates/larp-modman" }
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+iced-x86.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 # `tests/allocator_thread_reuse.rs` starts a thread ahead of a child's main.

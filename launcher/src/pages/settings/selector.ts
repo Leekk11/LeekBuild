@@ -48,7 +48,7 @@ export function prepareRow(row: HTMLElement, key: string): void {
   if (key === 'console') {
     for (const item of items) item.innerHTML = `<span>${esc(item.textContent ?? '')}</span>`
   }
-  if (key === 'console' || key === 'theme') return
+  if (key === 'engine' || key === 'console' || key === 'theme') return
   const group = row.querySelector<HTMLElement>('.segmented')
   const toggle = row.querySelector<HTMLInputElement>('.switch input')
   if (toggle && !wordedSwitches.includes(key)) return

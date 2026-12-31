@@ -539,6 +539,62 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 const INPUT_INVALID: u32 = 4;
 const SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 
+/// Modes adapted from codyrainy1/LarpCeption b129ecc08 (GPL-3.0-or-later).
+/// Keep this runner's existing per-role policy unless explicitly overridden.
+/// Never lower an audio priority already requested by the title itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SoundThreads {
+    Legacy,
+    Off,
+    ProAudio,
+    Highest,
+    TimeCritical,
+}
+
+impl SoundThreads {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            None => Self::Legacy,
+            Some("1") => Self::ProAudio,
+            Some("2") => Self::Highest,
+            Some("3") => Self::TimeCritical,
+            Some(_) => Self::Off,
+        }
+    }
+
+    pub(super) fn mmcss(self, legacy: bool) -> bool {
+        match self {
+            Self::Legacy => legacy,
+            Self::ProAudio => true,
+            _ => false,
+        }
+    }
+
+    /// XMA's existing opt-out (priority = None) takes precedence. APU and
+    /// DSP use the same policy with their own legacy priority and MMCSS.
+    pub(super) fn worker(self, priority: Option<i32>, mmcss: bool) -> (Option<i32>, bool) {
+        use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL};
+        if priority.is_none() {
+            return (None, false);
+        }
+        let level = match self {
+            Self::Legacy => priority,
+            Self::Off | Self::ProAudio => None,
+            Self::Highest => Some(THREAD_PRIORITY_HIGHEST),
+            Self::TimeCritical => Some(THREAD_PRIORITY_TIME_CRITICAL),
+        };
+        (level, self.mmcss(mmcss))
+    }
+}
+
+pub(super) fn sound_threads() -> SoundThreads {
+    static MODE: OnceLock<SoundThreads> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var_os("LARP_SOUND_THREADS");
+        SoundThreads::parse(raw.as_ref().map(|value| value.to_str().unwrap_or_default()))
+    })
+}
+
 struct Tuning {
     priority: bool,
     lead_ms: u32,
@@ -1399,11 +1455,12 @@ fn wake_decoder_slot(index: u32) {
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
                     use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
-                    // LARP_AUDIO_PRIORITY controls both priority and Pro Audio for XMA.
+                    // LARP_AUDIO_PRIORITY can veto both priority and Pro Audio for XMA.
                     let enabled = tuning().priority;
                     let priority = enabled.then_some(THREAD_PRIORITY_TIME_CRITICAL);
                     let _audio = super::placement::audio_thread(priority, "XMA", enabled);
-                    if let Some(hint) = mmcss_failure_hint(enabled, _audio.is_some()) {
+                    let requested = enabled && sound_threads().mmcss(true);
+                    if let Some(hint) = mmcss_failure_hint(requested, _audio.is_some()) {
                         tracing::warn!("XMA decoder thread priority: {hint}");
                     }
                     #[cfg(feature = "diagnostics")]
@@ -2064,6 +2121,33 @@ mod tests {
         assert!(input_ready(context, &mut voice, &tuning, 2));
         assert!(!voice.ended);
         assert_eq!(context.field(2, 26, 6), 0);
+    }
+
+    #[test]
+    fn sound_threads_preserves_legacy_and_explicit_xma_opt_out() {
+        let legacy = SoundThreads::parse(None);
+        assert_eq!(legacy.worker(Some(15), true), (Some(15), true));
+        assert_eq!(legacy.worker(Some(2), false), (Some(2), false));
+        for value in ["0", "1", "2", "3"] {
+            assert_eq!(SoundThreads::parse(Some(value)).worker(None, true), (None, false));
+        }
+    }
+
+    #[test]
+    fn sound_threads_modes_are_exclusive_and_unknown_values_fail_closed() {
+        for value in ["0", " OFF ", "False", "no", "4", "-1", ""] {
+            let mode = SoundThreads::parse(Some(value));
+            assert_eq!(mode.worker(Some(15), true), (None, false));
+            assert!(!mode.mmcss(true));
+        }
+        for (value, wanted) in [(" 1 ", (None, true)), ("2", (Some(2), false)), ("3", (Some(15), false))] {
+            let mode = SoundThreads::parse(Some(value));
+            for legacy in [true, false] {
+                assert_eq!(mode.worker(Some(2), legacy), wanted);
+                assert_eq!(mode.worker(Some(15), legacy), wanted);
+                assert_eq!(mode.mmcss(legacy), wanted.1);
+            }
+        }
     }
 
     #[test]

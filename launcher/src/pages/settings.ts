@@ -8,6 +8,7 @@ import { fitBadges, icons, launchFields, resolutionChoices, resolutionForAspect,
 import { currentFit, renderFitBar } from '../vram-fit'
 import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
+import { syncNativePanel } from '../native'
 import { saveConfig, saveTitleSetting } from '../persistence'
 import {
   el, focusPath, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, neuralRenderingWarning,
@@ -335,7 +336,8 @@ function drawSettingsTabContent(): void {
       const capturing = state.capturingBind?.action === key
       if (!capturing && ((changed && !changed.has(key)) ||
           (terms.length && !filterRow(row, key, state.definitions.get(key), terms, section.label)))) {
-        row.remove()
+        const container = row.closest('.engine-choice') ?? row
+        container.remove()
         continue
       }
       const flagged = fit.flagged_controls.includes(key)
@@ -387,6 +389,7 @@ function drawSettingsTabContent(): void {
   const preset = top && !prevRow ? (sameView && el('row-info')?.dataset.preset) || 'current' : undefined
   drawGraphicsTop(fit, top)
   const selected = replaceSettingsRows(host, fragment, fallback)
+  syncNativePanel(true)
   syncSettingsCounts()
   if (preset) showPreset(preset === 'custom' ? undefined : preset)
   else showRow(selected)

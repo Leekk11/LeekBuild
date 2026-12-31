@@ -16,6 +16,7 @@ pub(crate) mod crash;
 
 use crate::{
     config::{self, Config, PlayStationInput},
+    native,
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
@@ -57,6 +58,13 @@ pub enum Kind {
     Profile,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Mode {
+    Normal,
+    QuickPlay,
+    Rebuild,
+}
+
 impl Kind {
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -71,6 +79,8 @@ impl Kind {
 #[serde(rename_all = "camelCase")]
 struct Status {
     kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_stage: Option<&'static str>,
     active: bool,
     message: String,
     done: Option<u64>,

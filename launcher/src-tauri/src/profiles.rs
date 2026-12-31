@@ -485,6 +485,15 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    // Config::load checks for a nearby bundled core during Windows migration.
+    // Use an explicit fixture so unrelated builds in the shared target cannot affect these round trips.
+    fn portable_fixture(base: &Path) -> Config {
+        let mut config = Config::default();
+        config.paths.larp_exe = base.join("leek_build.exe");
+        fs::write(&config.paths.larp_exe, b"fixture").unwrap();
+        config
+    }
+
     // On Linux, loading fills paths the player left empty and records them as
     // automatic. Compare what would be stored, as `Config::save` does.
     fn stored(config: Config) -> Config {
@@ -618,7 +627,7 @@ mod tests {
     fn leaving_default_keeps_changes_made_in_game() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
+        let mut config = portable_fixture(base);
         config.paths.data_dir = base.join("data");
         let ini = settings::path(&config.paths.data_dir);
         let (config, _) = edit(base, config, Action::Create("Profile 1".into())).unwrap();
@@ -763,7 +772,7 @@ mod tests {
     fn round_trips_custom_profiles_without_overwriting_existing_profiles() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let mut config = Config::default();
+        let mut config = portable_fixture(base);
         config.paths.data_dir = base.join("data");
         let (mut config, _) = edit(base, config, Action::Create("Quality".into())).unwrap();
         config.launch.vsync = true;
@@ -833,7 +842,8 @@ mod tests {
         config.launch.game_language = "fr-FR".into();
         config.launch.disable_native_mods = true;
         config.launch.auto_minimize = false;
-        config.launch.auto_runtimes = false;
+        config.launch.auto_runtimes = true;
+        config.launch.engine = "native".into();
         config.launch.gpu_crash_diagnostics = true;
         let (mut config, _) = edit(base, config, Action::Create("Mine".into())).unwrap();
         config.launch.mip_bias = Some(-0.5);
@@ -848,7 +858,8 @@ mod tests {
         assert_eq!(shared["launch"]["gameLanguage"], "auto");
         assert_eq!(shared["launch"]["disableNativeMods"], false);
         assert_eq!(shared["launch"]["autoMinimize"], true);
-        assert_eq!(shared["launch"]["autoRuntimes"], true);
+        assert_eq!(shared["launch"]["autoRuntimes"], false);
+        assert_eq!(shared["launch"]["engine"], "classic");
         assert_eq!(shared["launch"]["gpuCrashDiagnostics"], false);
         shared["launch"]["mfgUnlocker"] = serde_json::json!("Z:\\untrusted.dll");
         shared["launch"]["ultimateEdition"] = false.into();
@@ -864,7 +875,8 @@ mod tests {
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
-        assert!(!config.launch.auto_runtimes);
+        assert!(config.launch.auto_runtimes);
+        assert_eq!(config.launch.engine, "native");
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
         assert!(
             config.profiles["Mine"]
@@ -884,7 +896,8 @@ mod tests {
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
-        assert!(!config.launch.auto_runtimes);
+        assert!(config.launch.auto_runtimes);
+        assert_eq!(config.launch.engine, "native");
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
         assert_eq!(Config::load(base).unwrap().active_profile, "Default");
         let (config, _) = edit(base, config, Action::Select("Mine (2)".into())).unwrap();
@@ -898,7 +911,7 @@ mod tests {
     fn names_are_trimmed_unique_and_default_is_protected() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        let config = Config::default();
+        let config = portable_fixture(base);
         assert!(edit(base, config.clone(), Action::Rename("Other".into())).is_err());
         let (config, _) = edit(base, config, Action::Create("  Éco ".into())).unwrap();
         assert_eq!(config.active_profile, "Éco");

@@ -27,6 +27,7 @@ use crate::hostmem::Pool;
 pub(crate) mod cardwait;
 pub(crate) mod hitch_detail;
 pub(crate) mod mip_early;
+mod upload_pool;
 mod sweepfree;
 mod refresh_index;
 mod vblanks;
@@ -2303,6 +2304,7 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// names any more (copies of windows of title memory).
 fn sweep() {
     tick();
+    crate::allocators::trim_idle();
     // Staged views, every few frames (`crate::descriptor::stage`).
     crate::descriptor::stage::sweep();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4432,6 +4434,9 @@ fn create(
             }
         };
         let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || umd);
+        // Decide before sampler priming, Streamline init and the first host PSO.
+        // The probe uses a separate device and never re-enters host().
+        crate::drivercache::configure(&device, &selected, policy.adaptive_driver_cache, desc.DeviceId);
         // Gameplay can initialize Streamline below. Prime before any SDK
         // has a chance to compile a pipeline, just as in offline preparation.
         let sampler_pipelines = if policy.sampler_priming == crate::vendor::SamplerPriming::WinePipelines {
@@ -7793,6 +7798,7 @@ fn bind_trim_worker(mut trim: impl FnMut(TrimPressure) + Send + 'static) -> Opti
 }
 
 fn trim_bind_on_worker(pressure: TrimPressure) {
+    crate::coldtargets::tick();
     let frame = crate::frame::current();
     // The parked surplus first: it is past the pools' caps already, so it
     // is what goes before anything a pool holds within its cap. Released
@@ -9841,6 +9847,8 @@ struct Deferred {
     /// bindings can check these without scanning every refresh and fill.
     gpu_writes: Vec<(usize, usize)>,
     uploads: Vec<ID3D12Resource>,
+    /// Unused tail of a mapped texture upload, owned by this recording alone.
+    footprint_page: Option<upload_pool::Page>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// The host memory `uploads` hold: each buffer's own allocation
@@ -9990,6 +9998,7 @@ impl Deferred {
     /// hold, each buffer's allocation counted whole: that, not their
     /// payload, is what the release thread's backlog is bounded by.
     fn take_uploads(&mut self) -> (Vec<ID3D12Resource>, u64) {
+        self.footprint_page = None;
         if self.uploads.is_empty() && self.upload_held == 0 {
             return (Vec::new(), 0);
         }
@@ -10034,6 +10043,7 @@ impl Deferred {
             copies,
             gpu_writes,
             uploads,
+            footprint_page: _,
             upload_bytes: _,
             upload_held: _,
             kept,
@@ -20911,15 +20921,14 @@ impl HostList {
         self.deferred().ends_at_write
     }
 
-    /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
-    pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
-        Some((buffer, data))
+    /// A texture footprint's upload buffer, aligned offset and CPU pointer
+    /// at that offset. The list keeps the buffer until its last flight ends.
+    pub(crate) fn upload_footprint(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.record.upload_footprint(size, crate::cpu_opts::upload_pool_v2(), |bytes| {
+            let (buffer, data) = host.upload_buffer(Pool::Upload, bytes)?;
+            name(&buffer, || format!("list upload {bytes:#x}"));
+            Some((buffer, data))
+        })
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
@@ -22351,6 +22360,22 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 #[inline]
 fn ranges_overlap(src: usize, dst: usize, len: usize) -> bool {
     len != 0 && src.abs_diff(dst) < len
+}
+
+/// RT's control path and retry after a fault. Keep the same accounting as
+/// read_into, but never retry the same in-place read via read_title.
+#[track_caller]
+pub(crate) fn read_rt_kernel(src: *const u8, dst: &mut [u8]) -> bool {
+    let at = src as usize;
+    if at.checked_add(dst.len()).is_none() || ranges_overlap(at, dst.as_ptr() as usize, dst.len()) {
+        return false;
+    }
+    if crate::regions::touches_taken(at, dst.len()) {
+        crate::regions::stale_read(at, dst.len(), std::panic::Location::caller());
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(at, dst.len());
+    read_kernel(src, dst.as_mut_ptr(), dst.len())
 }
 
 fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
@@ -23876,6 +23901,7 @@ impl Meter {
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();
+            crate::list::record_priority::report();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -28674,6 +28700,7 @@ mod fed_prelude_tests {
         crate::descriptor::host::check_warp_dynamic();
         crate::shadow::check_warp_snapshot(host);
         crate::resource::check_warp_v11_borrow();
+        upload_pool::check_warp(host);
         let shadow = crate::shadow::Shadow::fed_for_test(0x10000, 512);
         let mut refreshes = Batch::default();
         let other = crate::shadow::Shadow::fed_for_test(0x11000, 512);

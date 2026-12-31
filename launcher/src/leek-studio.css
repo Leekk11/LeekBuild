@@ -1,10 +1,10 @@
 /* ============================================================================
- * Leek Build Studio 1.0.5 — Flagship Visual Layer
+ * Leek Build Studio — Clean Graphite & Leek Visual Layer
  * Adapts automatically to the active palette tokens (--bg, --accent, etc.)
  * and real hardware detected by the Rust backend.
  * ============================================================================ */
 
-/* Ambient top accent spotlight across the window */
+/* Subtle neutral studio light across the top of the window (no neon wash) */
 .lb-frame {
   position: relative;
   background: var(--bg);
@@ -13,9 +13,9 @@
   content: "";
   position: absolute;
   inset: 0 0 auto 0;
-  height: 250px;
-  background: radial-gradient(58% 100% at 34% 0%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 72%);
-  opacity: 0.65;
+  height: 200px;
+  background: radial-gradient(64% 100% at 48% 0%, color-mix(in srgb, var(--fg) 5%, transparent), transparent 74%);
+  opacity: 0.7;
   pointer-events: none;
   z-index: 0;
 }
@@ -43,38 +43,48 @@
 /* Refined Left Navigation Rail */
 .top.lb-sidebar {
   width: 232px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--bg-elevated) 92%, var(--accent) 3%), color-mix(in srgb, var(--bg) 96%, #000));
-  border-inline-end: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+  background: var(--bg-elevated);
+  border-inline-end: 1px solid var(--border);
 }
 
-.top.lb-sidebar .brand-mark {
-  filter: drop-shadow(0 0 12px color-mix(in srgb, var(--accent) 32%, transparent));
+.top.lb-sidebar .brand-mark.lb-leek-mark {
+  filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.35));
+  transition: transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.top.lb-sidebar .brand:hover .brand-mark.lb-leek-mark {
+  transform: rotate(-6deg) scale(1.06);
+}
+.top.lb-sidebar .lb-leek-mark .leek-sprig {
+  transform-origin: 96px 156px;
+  transition: transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.top.lb-sidebar .brand:hover .lb-leek-mark .leek-sprig {
+  transform: rotate(5deg) scale(1.04);
 }
 
 .top.lb-sidebar .nv {
   position: relative;
-  border-radius: 11px;
+  border-radius: 10px;
   border: 1px solid transparent;
-  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.14s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .top.lb-sidebar .nv[aria-selected='true'] {
-  background: color-mix(in srgb, var(--accent) 13%, var(--surface));
-  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+  background: var(--surface);
+  border-color: var(--border-strong);
   color: var(--fg);
-  box-shadow: 0 6px 20px -12px color-mix(in srgb, var(--accent) 55%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--fg) 6%, transparent);
 }
 
 .top.lb-sidebar .nv[aria-selected='true']::before {
   content: "";
   position: absolute;
   inset-inline-start: -14px;
-  top: 7px;
-  bottom: 7px;
+  top: 8px;
+  bottom: 8px;
   width: 3px;
   border-radius: 0 4px 4px 0;
   background: var(--accent);
-  box-shadow: 0 0 12px var(--accent);
 }
 
 .top.lb-sidebar .nv[aria-selected='true'] .nv-icon {
@@ -88,10 +98,10 @@
   gap: 4px;
   padding: 10px 11px;
   margin-bottom: 8px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--surface) 82%, var(--bg));
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--surface) 78%, var(--bg));
   border: 1px solid var(--border);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--fg) 5%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--fg) 4%, transparent);
 }
 .lb-hw-head {
   display: flex;
@@ -138,17 +148,18 @@
   flex: 1;
   height: 22px;
   border-radius: 7px;
-  border: 2px solid transparent;
+  border: 1.5px solid color-mix(in srgb, var(--fg) 14%, transparent);
   cursor: pointer;
   padding: 0;
   transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 .lb-swatch:hover {
   transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--fg) 38%, transparent);
 }
 .lb-swatch[aria-pressed='true'] {
   border-color: var(--fg);
-  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg) 16%, transparent);
 }
 .lb-rail-link {
   display: flex;
@@ -174,54 +185,54 @@
 .lb-stage #section-tabs.tabs {
   margin: 0 28px 6px;
   padding: 4px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--bg-elevated) 88%, var(--bg));
+  border-radius: 11px;
+  background: var(--bg-elevated);
   border: 1px solid var(--border);
   width: fit-content;
   max-width: calc(100% - 56px);
 }
 .lb-stage #section-tabs .tab {
-  border-radius: 8px;
+  border-radius: 7px;
   transition: background-color 0.14s ease, color 0.14s ease;
 }
 .lb-stage #section-tabs .tab[aria-selected='true'] {
-  background: color-mix(in srgb, var(--surface) 96%, var(--accent) 8%);
-  box-shadow: 0 2px 8px -2px #0008, inset 0 0 0 1px var(--border-strong);
+  background: var(--surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35), inset 0 0 0 1px var(--border-strong);
 }
 
 /* Studio Hero Banner at top of Graphics Settings */
 .lb-hero {
   position: relative;
   overflow: hidden;
-  border-radius: 16px;
+  border-radius: 15px;
   padding: 20px 22px 18px;
   margin-bottom: 16px;
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border-strong));
+  border: 1px solid var(--border-strong);
   background:
-    radial-gradient(75% 120% at 86% 12%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 64%),
-    linear-gradient(135deg, color-mix(in srgb, var(--surface) 92%, var(--bg)), color-mix(in srgb, var(--bg-elevated) 96%, #000));
+    radial-gradient(60% 110% at 92% 20%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 68%),
+    linear-gradient(150deg, var(--surface), var(--bg-elevated));
   box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--accent) 30%, transparent),
-    0 14px 36px -22px #000c;
+    inset 0 1px 0 color-mix(in srgb, var(--fg) 7%, transparent),
+    0 12px 30px -22px rgba(0, 0, 0, 0.85);
 }
 .lb-hero-grid {
   position: absolute;
   inset: 0;
   background-image:
-    linear-gradient(color-mix(in srgb, var(--fg) 4%, transparent) 1px, transparent 1px),
-    linear-gradient(90deg, color-mix(in srgb, var(--fg) 4%, transparent) 1px, transparent 1px);
-  background-size: 32px 32px;
-  mask-image: radial-gradient(ellipse 90% 90% at 82% 35%, black 15%, transparent 78%);
+    linear-gradient(color-mix(in srgb, var(--fg) 3.2%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in srgb, var(--fg) 3.2%, transparent) 1px, transparent 1px);
+  background-size: 28px 28px;
+  mask-image: radial-gradient(ellipse 85% 90% at 86% 40%, black 15%, transparent 78%);
   pointer-events: none;
 }
-.lb-hero-skyline {
+.lb-hero-leek {
   position: absolute;
-  inset-inline-end: -8px;
-  bottom: -2px;
-  width: 340px;
-  height: 120px;
-  opacity: 0.22;
+  inset-inline-end: 6px;
+  bottom: -6px;
+  width: 240px;
+  height: 132px;
   pointer-events: none;
+  opacity: 0.92;
 }
 .lb-hero-inner {
   position: relative;
@@ -229,6 +240,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-width: calc(100% - 140px);
 }
 .lb-hero-meta {
   display: flex;
@@ -240,14 +252,17 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 10px;
+  padding: 3px 10px 3px 8px;
   border-radius: 99px;
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  background: color-mix(in srgb, var(--accent) 15%, var(--bg));
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg));
   color: var(--accent);
-  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+.lb-chip-leek {
+  flex: none;
 }
 .lb-hero-hw {
   display: inline-flex;
@@ -257,13 +272,13 @@
   border-radius: 99px;
   font-size: 11.5px;
   font-weight: 600;
-  background: color-mix(in srgb, var(--bg) 65%, transparent);
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
   color: var(--fg-muted);
   border: 1px solid var(--border);
 }
 .lb-hero h1 {
   margin: 2px 0 0;
-  font-size: clamp(20px, 2.3vw, 26px);
+  font-size: clamp(20px, 2.3vw, 25px);
   line-height: 1.2;
   letter-spacing: -0.02em;
 }
@@ -275,15 +290,15 @@
 /* Bottom Launch Dock Enhancements */
 .lb-frame .actionbar {
   backdrop-filter: blur(14px);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--bg-elevated) 92%, transparent), color-mix(in srgb, var(--bg) 98%, #000));
+  background: color-mix(in srgb, var(--bg-elevated) 95%, transparent);
+  border-top: 1px solid var(--border);
 }
 .lb-dock-pulse {
   display: inline-block;
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 10px var(--accent);
+  background: var(--ok);
   margin-inline-end: 7px;
   vertical-align: middle;
 }
@@ -292,7 +307,7 @@
   padding: 0 13px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  background: var(--surface);
   color: var(--fg-muted);
   font-size: 12.5px;
   font-weight: 600;
@@ -311,7 +326,7 @@
   padding: 0 13px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  background: var(--surface);
   color: var(--fg-muted);
   font-size: 12.5px;
   font-weight: 700;
@@ -319,7 +334,7 @@
   align-items: center;
   gap: 8px;
   white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 .lb-nomesh-btn:hover:not(:disabled) {
   background: var(--surface-hover);
@@ -327,66 +342,72 @@
   border-color: var(--border-strong);
 }
 .lb-nomesh-btn .lb-nomesh-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: color-mix(in srgb, var(--fg-muted) 55%, transparent);
-  transition: background-color 0.14s ease, box-shadow 0.14s ease;
+  transition: background-color 0.14s ease;
 }
 .lb-nomesh-btn.is-active {
-  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
-  border-color: color-mix(in srgb, var(--accent) 68%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--border));
   color: var(--fg);
-  box-shadow: 0 0 18px -6px color-mix(in srgb, var(--accent) 70%, transparent);
 }
 .lb-nomesh-btn.is-active .lb-nomesh-dot {
   background: var(--accent);
-  box-shadow: 0 0 10px var(--accent);
 }
 .lb-nomesh-btn.is-recommended {
-  border-color: rgba(245, 158, 11, 0.72);
-  color: #fbbf24;
-  background: rgba(245, 158, 11, 0.12);
-  box-shadow: 0 0 16px -6px rgba(245, 158, 11, 0.65);
+  border-color: rgba(229, 169, 76, 0.65);
+  color: #f3c16c;
+  background: rgba(229, 169, 76, 0.1);
 }
 .lb-nomesh-btn.is-recommended .lb-nomesh-dot {
-  background: #f59e0b;
-  box-shadow: 0 0 9px #f59e0b;
+  background: #e5a94c;
 }
 .lb-frame #topbar-launch {
-  background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 78%, #fff));
+  background: var(--accent);
+  color: var(--accent-fg);
   font-weight: 800;
   letter-spacing: 0.03em;
-  box-shadow: 0 8px 24px -8px color-mix(in srgb, var(--accent) 65%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 14px -6px rgba(0, 0, 0, 0.65);
+  transition: filter 0.14s ease, transform 0.12s ease;
+}
+.lb-frame #topbar-launch:hover:not(:disabled) {
+  filter: brightness(1.07);
+  transform: translateY(-1px);
 }
 .lb-frame #topbar-launch.is-running {
   background: var(--danger);
   color: #fff;
-  box-shadow: 0 8px 24px -8px color-mix(in srgb, var(--danger) 65%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 4px 14px -6px rgba(0, 0, 0, 0.65);
 }
 
 @media (max-width: 780px) {
   .lb-hw-card,
   .lb-swatches,
-  .lb-tg-btn {
+  .lb-tg-btn,
+  .lb-hero-leek {
     display: none;
+  }
+  .lb-hero-inner {
+    max-width: 100%;
   }
 }
 
 .lb-frame .looks .look.is-recommended {
-  box-shadow: inset 0 0 0 1.5px rgba(245, 166, 35, 0.72), 0 0 18px -6px rgba(245, 166, 35, 0.35);
+  box-shadow: inset 0 0 0 1.5px rgba(229, 169, 76, 0.68);
 }
 
-/* FPS & Crash Doctor Card (v1.2.0) */
+/* FPS & Crash Doctor Card */
 .lb-doctor-card {
   display: flex;
   flex-direction: column;
   gap: 14px;
   padding: 16px 18px;
   border-radius: 14px;
-  background: linear-gradient(155deg, color-mix(in srgb, var(--surface) 92%, var(--accent) 4%), color-mix(in srgb, var(--bg-elevated) 95%, #000));
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--fg) 6%, transparent);
+  background: linear-gradient(160deg, var(--surface), var(--bg-elevated));
+  border: 1px solid var(--border-strong);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--fg) 5%, transparent);
 }
 .lb-doctor-head {
   display: flex;

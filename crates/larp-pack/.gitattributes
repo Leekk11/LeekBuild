@@ -1,0 +1,3 @@
+# Files embedded in the Native recipe must match across checkouts.
+*.rs text eol=lf
+shaders/** text eol=lf

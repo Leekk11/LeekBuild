@@ -61,6 +61,7 @@ impl Status {
     fn starting(kind: Kind) -> Self {
         Self {
             kind,
+            native_stage: None,
             active: true,
             message: String::new(),
             done: None,
@@ -167,14 +168,14 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
-        quick_play: bool,
+        mode: Mode,
     ) -> Result<()> {
         let operation = self.reserve(kind)?;
         // Counted before any check, so an attempt that never started shows too.
         let attempt = self.history.lock().unwrap().begin(kind);
         let mut slot = Some(operation);
         let result = self.launch(
-            &mut slot, attempt, app, base, config, kind, changes, quick_play,
+            &mut slot, attempt, app, base, config, kind, changes, mode,
         );
         if let Err(error) = &result {
             // Still reserved: no other attempt can begin before this one ends.
@@ -205,7 +206,7 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
-        quick_play: bool,
+        mode: Mode,
     ) -> Result<()> {
         config.validate()?;
         crate::platform::ready(base)?;
@@ -218,7 +219,15 @@ impl Runner {
         let vendor = hardware.vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
-        let first = planned(&ctx, &config, &root, kind, false)?;
+        let mut first = planned(&ctx, &config, &root, kind, false)?;
+        let native = native::selected(&config, kind);
+        if mode == Mode::Rebuild {
+            ensure!(native && kind == Kind::Shaders, "Rebuild requires Native shader preparation.");
+            first.arg("--rebuild");
+        }
+        if native {
+            first.env("LARP_LOG_FILE", base.join("logs/leek_build.log"));
+        }
         self.check_cancelled()?;
         let overrides = if kind == Kind::Play {
             let changes = ctx.settings_changes(&config, changes);
@@ -241,6 +250,9 @@ impl Runner {
         };
         let runner = self.clone();
         let operation = slot.take().expect("start reserved the operation");
+        if native {
+            output.status.native_stage = Some("starting");
+        }
         output.message(format!("Starting {}", kind.label()));
         let ends = EndOnPanic {
             history: self.history.clone(),
@@ -254,7 +266,7 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
-            if quick_play
+            if mode == Mode::QuickPlay
                 && let Some(warning) = crate::quick_play::pairing_warning(&config.paths.larp_exe)
             {
                 output.note(warning);
@@ -392,7 +404,8 @@ impl Runner {
                 .unwrap()
                 .adjusted(output.attempt, "LARP_MOUSE_RAW_THREAD=0 (TrueKeys)");
         }
-        if matches!(kind, Kind::Play | Kind::Shaders) {
+        let native = native::selected(config, kind);
+        if matches!(kind, Kind::Play | Kind::Shaders) && !native {
             crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
             warn_foreign_shaders(config, root, output);
             warn_shader_pack_mismatch(config, root, output);
@@ -420,7 +433,7 @@ impl Runner {
                 return self.execute(recheck, output, config);
             }
         }
-        if self.should_translate(kind, &report, &config.launch.prepare_mode)? {
+        if !native && self.should_translate(kind, &report, &config.launch.prepare_mode)? {
             output.status.done = None;
             output.status.total = None;
             output.message("Translating shaders in compatibility mode");
@@ -465,19 +478,25 @@ impl Runner {
             .as_secs();
         let mut running = crate::platform::RunningChild::spawn(command, &mut output.installation)?;
         let minimize_window = config.launch.auto_minimize;
-        let spawned = Instant::now();
+        let mut spawned = Instant::now();
         let mut companions =
             auto_companions(config, output.status.kind, crate::mods::native_override());
         // The Unix wrapper's PID cannot identify a guest crash record.
-        let pid = if !crate::platform::WRAPPED {
+        let mut pid = if !crate::platform::WRAPPED {
             running.child.id()
         } else {
             0
         };
         let stdout = running.child.stdout.take().unwrap();
         let stderr = running.child.stderr.take().unwrap();
+        let mut session = native::selected(config, output.status.kind).then(|| {
+            native::Session::new(config.paths.larp_exe.parent().expect("validated runner"), pid)
+        });
+        let mut native_error = None;
 
-        if output.status.kind == Kind::Play {
+        if session.is_some() {
+            output.message("Preparing Native shaders");
+        } else if output.status.kind == Kind::Play {
             output.message(if !crate::platform::WRAPPED {
                 "Game running"
             } else {
@@ -525,6 +544,43 @@ impl Runner {
             let mut update = None;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
+                if session.is_some() && line.source == "stderr" {
+                    native::record_error(&mut native_error, &line.text);
+                    match native::event(line) {
+                        Some(native::Event::Progress(stage, done, total)) if !guest_started => {
+                            output.status.native_stage = Some(stage);
+                            output.status.done = Some(done);
+                            output.status.total = Some(total);
+                            update = Some(line.text.clone());
+                        }
+                        Some(native::Event::Running(game)) if output.status.kind == Kind::Play => {
+                            if session.as_mut().unwrap().track(game) {
+                                pid = game;
+                            } else {
+                                output.note("Could not verify the Native game handle. Following the Leek Build core.");
+                            }
+                            if !guest_started && minimize_window && let Some(window) = output.app.get_webview_window("main") {
+                                let _ = window.minimize();
+                            }
+                            guest_started = true;
+                            spawned = Instant::now();
+                            output.status.native_stage = Some("running");
+                            output.status.done = None;
+                            output.status.total = None;
+                            update = Some("Game running".into());
+                        }
+                        Some(native::Event::Classic) if output.status.kind == Kind::Play => {
+                            session = None;
+                            pid = running.child.id();
+                            output.status.native_stage = None;
+                            output.status.done = None;
+                            output.status.total = None;
+                            update = Some("Game running".into());
+                        }
+                        Some(native::Event::Cancelled) => self.stop()?,
+                        _ => {}
+                    }
+                }
                 if crate::platform::WRAPPED
                     && !guest_started
                     && output.status.kind == Kind::Play
@@ -549,7 +605,7 @@ impl Runner {
                     diagnostics.preparation.combined(line);
                 }
                 unknown_prepare |= unsupported_preparation(&lower);
-                if output.status.kind == Kind::Shaders {
+                if output.status.kind == Kind::Shaders && session.is_none() {
                     if let Some((done, total)) = progress(&line.text) {
                         output.status.done = Some(done);
                         output.status.total = Some(total);
@@ -567,7 +623,11 @@ impl Runner {
             }
             if exit.is_none() {
                 let cancelled = self.active.lock().unwrap().cancelled;
-                exit = match running.poll(cancelled) {
+                let signal = match &mut session {
+                    Some(native) if cancelled => native.request_stop(),
+                    _ => Ok(cancelled),
+                };
+                exit = match signal.and_then(|force| running.poll(force)) {
                     Ok(status) => status,
                     Err(error) => {
                         // A failed signal must surface promptly. Keep a reaper
@@ -582,6 +642,7 @@ impl Runner {
                     output.installation.reaped();
                     exited_at = Some(Instant::now());
                 } else if !cancelled
+                    && (session.is_none() || guest_started)
                     && !crate::platform::WRAPPED
                     && spawned.elapsed() >= Duration::from_secs(4)
                     && let Some(item) = companions.next()
@@ -610,6 +671,14 @@ impl Runner {
             && let Some(path) = log_file.as_deref()
         {
             diagnostics.preparation.observe_log_file(path, started);
+        }
+        if let Some(native) = session {
+            native.wait_for_game()?;
+            if !exit.unwrap().success() && !self.active.lock().unwrap().cancelled
+                && let Some(message) = native_error
+            {
+                anyhow::bail!("{message}");
+            }
         }
         Ok(RunReport {
             exit: exit.unwrap(),

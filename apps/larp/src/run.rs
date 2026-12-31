@@ -164,6 +164,11 @@ pub fn run(
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let title = load_title(title_dir, || known);
+    // The two engines use the same saves, including after a Native-to-Classic restart.
+    #[cfg(windows)]
+    if execute && hash.as_str() == crate::native::BUILD {
+        crate::native::alone_with_the_saves(&cfg.data_subdir(&format!("{:08X}", title.id))?)?;
+    }
     if title.id != 0 {
         preserve_zero_title_data(&cfg.data_dir, title.id);
     }
@@ -377,6 +382,8 @@ pub fn run(
     larp_hle::native_actions::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
+    larp_gpu::log_cpu_options();
+    larp_core::thread_policy::init();
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
@@ -420,6 +427,14 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // SAFETY: all earlier hooks have first claim. No title thread runs yet.
+    unsafe {
+        let len = image.info().size_of_image as usize;
+        crate::rage_opt::install(&hash, &image, &resolver);
+        crate::hooks::sysdep_futex(&hash, image.base(), len);
+        crate::at_speed::install(&hash, image.base(), len);
+        crate::shared_pages::install(&hash, image.base(), len);
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

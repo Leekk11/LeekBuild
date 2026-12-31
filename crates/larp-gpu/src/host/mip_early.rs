@@ -220,12 +220,6 @@ impl Batch {
         self.maybe_offer(before);
     }
 
-    pub(crate) fn extend(&mut self, ops: impl IntoIterator<Item = Op>) {
-        let before = self.ops.len();
-        self.ops.extend(ops);
-        self.maybe_offer(before);
-    }
-
     pub(crate) fn take(&mut self) -> (Vec<Op>, Ticket) {
         (std::mem::take(&mut self.ops), Ticket(self.ticket.0.take()))
     }

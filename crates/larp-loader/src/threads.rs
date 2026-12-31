@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::{DLL_PROCESS_DETACH, LoadedImage};
 
-const DLL_THREAD_ATTACH: u32 = 2;
+pub(crate) const DLL_THREAD_ATTACH: u32 = 2;
 const DLL_THREAD_DETACH: u32 = 3;
 
 struct Mapped {
@@ -171,57 +171,32 @@ fn end_process() {
 /// process fails fast) and which run no title code (no title image uses
 /// that pool).
 fn end_other_threads(keep: &[u32]) {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE, TerminateThread,
-        THREAD_QUERY_INFORMATION,
+        GetCurrentThreadId, THREAD_QUERY_INFORMATION, THREAD_TERMINATE, TerminateThread,
     };
-    // SAFETY: plain queries of the calling process and thread.
-    let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+    // SAFETY: a plain query of the calling thread.
+    let me = unsafe { GetCurrentThreadId() };
     let mut ended = std::collections::HashSet::new();
     loop {
-        // SAFETY: a snapshot of every thread, walked with a sized entry.
-        let others: Vec<u32> = unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
-                break;
+        let threads = larp_core::process_threads::current(THREAD_TERMINATE | THREAD_QUERY_INFORMATION);
+        let mut found = false;
+        for (id, owned) in threads {
+            if id == me || keep.contains(&id) || !ended.insert(id) {
+                continue;
             }
-            let mut entry = THREADENTRY32 {
-                dwSize: size_of::<THREADENTRY32>() as u32,
-                ..std::mem::zeroed()
-            };
-            let mut ids = Vec::new();
-            let mut more = Thread32First(snapshot, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == process
-                    && entry.th32ThreadID != me
-                    && !keep.contains(&entry.th32ThreadID)
-                {
-                    ids.push(entry.th32ThreadID);
-                }
-                more = Thread32Next(snapshot, &mut entry) != 0;
-            }
-            CloseHandle(snapshot);
-            ids
-        };
-        let new: Vec<u32> = others.into_iter().filter(|id| ended.insert(*id)).collect();
-        if new.is_empty() {
-            break;
-        }
-        for id in new {
-            // SAFETY: a thread of this process, which is exiting.
+            found = true;
+            let thread = owned.as_raw_handle();
+            // SAFETY: the owned handle identifies a thread of this exiting
+            // process. Exclude the system thread pool just as before.
             unsafe {
-                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id);
-                if !thread.is_null() {
-                    if !starts_in(thread, c"ntdll.dll") {
-                        TerminateThread(thread, 0);
-                    }
-                    CloseHandle(thread);
+                if !starts_in(thread, c"ntdll.dll") {
+                    TerminateThread(thread, 0);
                 }
             }
+        }
+        if !found {
+            break;
         }
     }
 }

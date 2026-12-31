@@ -132,7 +132,8 @@ fn pressure(vram_level: u32, low_ram: bool) -> bool {
     vram_level > 0 || low_ram
 }
 
-fn live_memory_pressure() -> bool {
+/// Cached VRAM and RAM signals only, safe on the per-texture streaming path.
+pub fn live_memory_pressure() -> bool {
     pressure(crate::cardmem::pressure_level(), crate::heaps::storage_low_ram())
 }
 

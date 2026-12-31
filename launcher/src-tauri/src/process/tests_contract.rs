@@ -38,6 +38,7 @@ type Env = BTreeMap<&'static str, &'static str>;
 
 fn basic() -> Env {
     Env::from([
+        ("LARP_ENGINE", "classic"),
         ("LARP_LOG", "info"),
         ("NO_COLOR", "1"),
         ("LARP_CACHE_DIR", "@/warm cache"),
@@ -388,8 +389,8 @@ fn only_an_unsupported_failed_preparation_can_fall_back_and_never_balanced() {
     let console = "error: unexpected argument '--console' found";
     for mode in ["fast", "balanced", "full"] {
         let message = decide(Kind::Shaders, mode, 2, console).unwrap_err().to_string();
-        assert!(message.contains("older release") && message.contains("bundled vodka.exe"));
-        assert!(message.contains("Settings → Launcher → Folders → VODKA core"));
+        assert!(message.contains("older release") && message.contains("Choose a compatible core"));
+        assert!(message.contains("Settings → Launcher → Folders → Leek Build core"));
         assert!(decide(Kind::Shaders, mode, 2, &format!("prepare-shaders: {console}")).is_err());
     }
     assert!(!decide(Kind::Play, "fast", 2, console).unwrap());
@@ -409,7 +410,7 @@ fn only_an_unsupported_failed_preparation_can_fall_back_and_never_balanced() {
         decide(Kind::Shaders, "balanced", 1, unsupported)
             .unwrap_err()
             .to_string(),
-        "Balanced requires a newer VODKA core. Update or choose Fast or Full."
+        "Balanced requires a newer Leek Build core. Choose Fast or Full."
     );
     runner.active.lock().unwrap().cancelled = true;
     for mode in ["fast", "full", "balanced"] {
@@ -495,12 +496,14 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 
 // Independent snapshot, including launch settings supplied by the shared title schema.
 const MANAGED: &str = "
-    LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
+    ENGINE LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_LETTERBOX NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     SECONDARY_MIP_BIAS ANISO_16 FULL_REFLECTIONS
+    XMEM_LAZY_COMMIT OPT_COPY_SLAB_TRIM OPT_SMART_MIP_STREAM OPT_SUBRENDER_BALANCE INLINE_COMPUTE_V2
+    INLINE_GRAPHICS_BIND SUBRENDER_SKIP_YIELD OPT_DYNAMIC_BLOCKS LOG_HITCH_DETAIL
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE FRAME_PACING UPSCALER
     UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
     FRAME_WARP_MAX_DEG TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
@@ -581,6 +584,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
 fn process_status_and_batched_log_payloads() {
     let mut status = Status {
         kind: Kind::Shaders,
+        native_stage: None,
         active: true,
         message: "Preparing".into(),
         done: Some(1),

@@ -472,6 +472,12 @@ pub(crate) fn set_priority(device: &ID3D12Device, object: &impl Interface, prior
     if !can_apply_priority(crate::cardmem::residency_tiers_enabled()) {
         return false;
     }
+    apply_priority(device, object, priority)
+}
+
+/// Common D3D12 call. The caller selects its policy (allocation tiers or
+/// cold alias targets) and verifies that this object owns its allocation.
+pub(crate) fn apply_priority(device: &ID3D12Device, object: &impl Interface, priority: Priority) -> bool {
     let Some(dev1) = PRIORITY_DEVICE
         .get_or_init(|| device.cast::<ID3D12Device1>().ok())
         .as_ref()

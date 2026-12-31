@@ -1,4 +1,47 @@
 .settings-tools [hidden] { display: none; }
+#row-engine .segmented {
+  display: flex;
+  padding: 3px;
+  gap: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg);
+}
+#row-engine .seg-btn {
+  min-width: 84px;
+  min-height: 30px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  color: var(--fg-muted);
+  font: 600 14px/1 var(--font-sans);
+  background: transparent;
+  box-shadow: none;
+}
+#row-engine .seg-btn:hover:enabled { background: var(--surface-hover); color: var(--fg); }
+#row-engine .seg-btn[aria-checked='true'] { color: var(--accent-fg); background: var(--accent); }
+#native-shaders {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px 14px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  border-radius: var(--radius-md);
+  margin: 0 0 6px;
+}
+.native-files, .native-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.native-files { margin-top: 6px; }
+.native-file {
+  color: var(--fg-muted);
+  background: var(--bg);
+  padding: 3px 9px;
+  font-size: 12px;
+  border-radius: var(--radius-pill);
+}
+.native-file.ready { color: var(--accent); }
 .sync-pill.is-error {
   width: auto;
   max-width: 100%;

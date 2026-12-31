@@ -98,6 +98,131 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+// Adapted from REA's sorted RT ranges (LarpCeption a52133514). This fork
+// orders builds *within* record_jobs, one scratch/result pair at a time.
+type InlineRanges = smallvec::SmallVec<[(u64, u64); 8]>;
+
+fn ranges_overlap_sorted(sorted: &[(u64, u64)], incoming: &[(u64, u64)]) -> bool {
+    incoming.iter().any(|&(lo, hi)| {
+        if lo >= hi || sorted.last().is_none_or(|&(_, end)| end <= lo) || hi <= sorted[0].0 {
+            return false;
+        }
+        let i = sorted.partition_point(|&(_, end)| end <= lo);
+        sorted.get(i).is_some_and(|&(start, _)| start < hi)
+    })
+}
+
+fn merge_sorted_ranges(sorted: &mut InlineRanges, incoming: &[(u64, u64)]) {
+    for &(lo, hi) in incoming {
+        if lo >= hi {
+            continue;
+        }
+        if let Some(last) = sorted.last_mut() && lo >= last.1 {
+            if lo == last.1 {
+                last.1 = hi;
+            } else {
+                sorted.push((lo, hi));
+            }
+            continue;
+        }
+        let i = sorted.partition_point(|&(_, end)| end < lo);
+        if i == sorted.len() || hi < sorted[i].0 {
+            sorted.insert(i, (lo, hi));
+            continue;
+        }
+        sorted[i].0 = lo.min(sorted[i].0);
+        sorted[i].1 = hi.max(sorted[i].1);
+        let mut end = i + 1;
+        while end < sorted.len() && sorted[end].0 <= sorted[i].1 {
+            sorted[i].1 = sorted[i].1.max(sorted[end].1);
+            end += 1;
+        }
+        if end != i + 1 {
+            sorted.drain(i + 1..end);
+        }
+    }
+}
+
+// Results and scratch are often separate monotone streams. Keep them
+// separate so appending a result never shifts a long run of scratch rows.
+// Use a tree only for a large, out-of-order stream. Inserting into a flat
+// array then shifts at most MAX_SHIFT rows and never goes quadratic.
+const MAX_SHIFT: usize = 64;
+
+#[derive(Default)]
+struct Runs {
+    sorted: InlineRanges,
+    scattered: std::collections::BTreeMap<u64, u64>,
+}
+
+impl Runs {
+    fn overlaps(&self, pair: &[(u64, u64); 2]) -> bool {
+        if self.scattered.is_empty() {
+            return ranges_overlap_sorted(&self.sorted, pair);
+        }
+        (!self.sorted.is_empty() && ranges_overlap_sorted(&self.sorted, pair))
+            || pair.iter().any(|&(lo, hi)| {
+                lo < hi && self.scattered.range(..hi).next_back().is_some_and(|(_, &end)| end > lo)
+            })
+    }
+
+    fn insert(&mut self, (lo, hi): (u64, u64)) {
+        if lo >= hi {
+            return;
+        }
+        if self.scattered.is_empty() {
+            if self.sorted.len() < MAX_SHIFT || self.sorted.last().is_some_and(|&(_, end)| lo >= end) {
+                merge_sorted_ranges(&mut self.sorted, &[(lo, hi)]);
+                return;
+            }
+            // A late out-of-order insert must not migrate a long batch
+            // all at once. Leave large prefixes intact for lookup.
+            if self.sorted.len() == MAX_SHIFT {
+                self.scattered.extend(std::mem::take(&mut self.sorted));
+            }
+        }
+        // Only disjoint ranges reach this point. The predecessor of an
+        // incoming end is enough for an overlap test, even for neighbours.
+        self.scattered.insert(lo, hi);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RtBuildRanges {
+    results: Runs,
+    scratch: Runs,
+    builds: usize,
+    max_dest: bool,
+}
+
+impl RtBuildRanges {
+    pub(crate) fn builds(&self) -> usize {
+        self.builds
+    }
+
+    /// Both ranges are checked against all earlier builds before either
+    /// enters the new union. A build never hazards its own other range.
+    pub(crate) fn prepare_blas_batch(&mut self, pair: [(u64, u64); 2], wait: bool) -> bool {
+        let wait = wait || self.results.overlaps(&pair) || self.scratch.overlaps(&pair);
+        if wait {
+            for runs in [&mut self.results, &mut self.scratch] {
+                runs.sorted.clear();
+                runs.scattered.clear();
+            }
+            self.builds = 0;
+            self.max_dest = false;
+        }
+        let [dest, scratch] = pair;
+        // Match the old map's count of distinct destinations, including
+        // saturation to an empty range at the last possible address.
+        self.builds += usize::from(dest.0 != u64::MAX || !self.max_dest);
+        self.max_dest |= dest.0 == u64::MAX;
+        self.results.insert(dest);
+        self.scratch.insert(scratch);
+        wait
+    }
+}
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -3158,6 +3283,85 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_out_of_order_build_keeps_both_the_prefix_and_the_tree_visible() {
+        for n in [MAX_SHIFT, MAX_SHIFT + 1, 4_096] {
+            for hit in [8, 32, 32 + (n as u64 - 1) * 16, 1 << 40] {
+                let mut batch = RtBuildRanges::default();
+                for i in 0..n as u64 {
+                    let start = 32 + i * 16;
+                    let scratch = (1 << 40) + i * 8;
+                    assert!(!batch.prepare_blas_batch([(start, start + 8), (scratch, scratch + 8)], false));
+                }
+                assert_eq!(batch.scratch.sorted.len(), 1);
+                assert!(!batch.prepare_blas_batch([(8, 16), (1 << 42, (1 << 42) + 8)], false));
+                assert_eq!(batch.results.sorted.len(), if n == MAX_SHIFT { 0 } else { n });
+                assert!(batch.results.scattered.contains_key(&8));
+                assert_eq!(batch.builds(), n + 1);
+                // A new scratch aliases an old result or a merged scratch.
+                assert!(batch.prepare_blas_batch([(16, 24), (hit, hit + 1)], false));
+                assert_eq!(batch.builds(), 1);
+                assert!(batch.results.scattered.is_empty());
+                assert!(!batch.prepare_blas_batch([(24, 32), (1 << 42, (1 << 42) + 8)], false));
+            }
+        }
+    }
+
+    #[test]
+    fn sorted_rt_ranges_match_half_open_union_in_16384_random_sets() {
+        fn overlaps(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+            a.iter().any(|&(x, y)| {
+                x < y && b.iter().any(|&(u, v)| u < v && x < v && u < y)
+            })
+        }
+        let mut seed = 0x835f_05a8_ef7a_2bd1u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut sorted = InlineRanges::new();
+        let fixed = [(9, 12), (7, 9), (7, 9), (8, 11), (12, 12), (u64::MAX - 8, u64::MAX)];
+        merge_sorted_ranges(&mut sorted, &fixed);
+        assert_eq!(&sorted[..], &[(7, 12), (u64::MAX - 8, u64::MAX)]);
+        assert!(!ranges_overlap_sorted(&sorted, &[(0, 7), (12, u64::MAX - 8), (9, 9)]));
+        assert!(ranges_overlap_sorted(&sorted, &[(u64::MAX - 1, u64::MAX)]));
+        for i in 0..16_384 {
+            let mut make = || {
+                let mut set = Vec::<(u64, u64)>::new();
+                for _ in 0..next() % 24 {
+                    let x = next();
+                    let lo = match x % 8 {
+                        0 => u64::MAX - (x >> 32) % 128,
+                        1 => x,
+                        2 => set.last().map_or(0, |&(_, y)| y),
+                        _ => (x >> 32) % 1024,
+                    };
+                    let hi = lo.saturating_add(next() % 21);
+                    set.push(match next() % 12 {
+                        0 => set.last().copied().unwrap_or((0, 0)),
+                        1 => (hi, lo),
+                        _ => (lo, hi),
+                    });
+                }
+                set
+            };
+            let (a, b) = (make(), make());
+            sorted.clear();
+            for piece in a.chunks(3) {
+                merge_sorted_ranges(&mut sorted, piece);
+            }
+            assert!(sorted.iter().all(|&(lo, hi)| lo < hi));
+            assert!(sorted.windows(2).all(|w| w[0].1 < w[1].0));
+            assert_eq!(ranges_overlap_sorted(&sorted, &b), overlaps(&a, &b), "case {i}");
+            for query in &b {
+                let one = std::slice::from_ref(query);
+                assert_eq!(ranges_overlap_sorted(&sorted, one), overlaps(&a, one), "case {i}");
+            }
+        }
+    }
 
     #[test]
     fn a_barrier_goes_before_the_dispatch_past_each_full_run() {

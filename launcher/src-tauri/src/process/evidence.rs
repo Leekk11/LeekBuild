@@ -10,12 +10,13 @@ pub(super) enum StartupError {
 }
 
 pub(super) fn d3d12_startup_error(line: &str) -> Option<StartupError> {
-    if line == "Error: VODKA requires Direct3D 12 enhanced barriers (0x887A0004)." {
+    let line = line.strip_prefix("Error: Leek Build ").or_else(|| line.strip_prefix("Error: VODKA "))?;
+    if line == "requires Direct3D 12 enhanced barriers (0x887A0004)." {
         return Some(StartupError::EnhancedBarriers);
     }
     // The HRESULT alone does not identify a missing capability.
     let hex = line
-        .strip_prefix("Error: VODKA could not initialize Direct3D 12 (0x")?
+        .strip_prefix("could not initialize Direct3D 12 (0x")?
         .strip_suffix(").")?;
     if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

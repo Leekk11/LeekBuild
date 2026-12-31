@@ -82,11 +82,25 @@ pub(crate) fn parse(text: &str) -> Values {
 }
 
 pub fn read_optional(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
-    }
+    let read = || -> Result<String> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(error) => return Err(error.into()),
+        };
+        // Native also reads BOM-marked UTF-16 settings. Reject incomplete
+        // input before a launcher edit can overwrite it with replacement text.
+        if path.file_name().is_some_and(|name| name == "settings.ini")
+            && matches!(&bytes[..], [0xff, 0xfe, ..] | [0xfe, 0xff, ..])
+        {
+            let (words, tail) = bytes[2..].as_chunks::<2>();
+            ensure!(tail.is_empty(), "Incomplete UTF-16 setting");
+            let decode = if bytes[0] == 0xff { u16::from_le_bytes } else { u16::from_be_bytes };
+            return Ok(String::from_utf16(&words.iter().copied().map(decode).collect::<Vec<_>>())?);
+        }
+        Ok(String::from_utf8(bytes)?)
+    };
+    read().with_context(|| format!("Reading {}", path.display()))
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -393,6 +407,27 @@ fn save_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_both_native_utf16_orders_and_preserves_unedited_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = "\u{feff}frame_rate = 30\n; заметка\nsteady_indirect_light = on\n";
+        for encode in [u16::to_le_bytes, u16::to_be_bytes] {
+            let mut bytes: Vec<_> = original.encode_utf16().flat_map(encode).collect();
+            atomic_write(&path(dir), &bytes).unwrap();
+            assert_eq!(load(dir).unwrap()["frame_rate"], "30");
+            save(dir, &Values::new()).unwrap();
+            assert_eq!(fs::read(path(dir)).unwrap(), bytes);
+            save(dir, &Values::from([("frame_rate".into(), "40".into())])).unwrap();
+            let changed = read_optional(&path(dir)).unwrap();
+            assert!(changed.contains("frame_rate = 40") && changed.contains("; заметка\nsteady_indirect_light = on"));
+            bytes.pop();
+            atomic_write(&path(dir), &bytes).unwrap();
+            assert!(save(dir, &Values::new()).is_err());
+            assert_eq!(fs::read(path(dir)).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn reads_and_rewrites_bom_prefixed_first_ini_key() {

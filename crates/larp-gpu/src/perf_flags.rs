@@ -15,6 +15,16 @@ pub(crate) fn default_on_flag(asked: Option<&str>) -> bool {
     })
 }
 
+/// Default-off (opt-in) switches with explicit on words.
+pub(crate) fn default_off_flag(asked: Option<&str>) -> bool {
+    asked.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
 /// Read and log once inside the caller's process-wide initializer.
 pub(crate) fn env_default_on(var: &str, label: &str) -> bool {
     let on = default_on_flag(std::env::var(var).ok().as_deref());

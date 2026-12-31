@@ -96,6 +96,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+mod live_chunks;
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -109,8 +110,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
+use crate::bvh::read;
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
+use live_chunks::{ChunkRef, Structures};
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
@@ -1100,8 +1103,6 @@ struct Structure {
     /// A bottom level's copy of its positions, a top level's instance
     /// array (none for a bottom level whose copy was refused, or with no triangles).
     range: Option<Arc<Range>>,
-    /// A top level: the copies of the bottom levels alive when it was built.
-    ranges: Option<Arc<Vec<Arc<Range>>>>,
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
@@ -1609,7 +1610,13 @@ impl<T> std::ops::Deref for Versions<T> {
     }
 }
 
-type Structures = BTreeMap<u64, Versions>;
+impl Versions {
+    /// A foreign listener without a submitted version sees the newest
+    /// pending first build. A pending TLAS can also hide that BLAS.
+    fn foreign_first_bottom(&self) -> bool {
+        self.submitted.is_none() && self.pending.last().is_some_and(|g| !g.top)
+    }
+}
 
 #[cfg(test)]
 mod generation_tests {
@@ -2177,7 +2184,8 @@ impl Recordings {
         let old = m.get(&at);
         // Awaited entries also depend on the exact first build, even when
         // a new writer uses the same address and backing.
-        let changed = (!data.top && old.is_none_or(|s| s.submitted.is_none()))
+        let changed = old.is_some_and(Versions::foreign_first_bottom)
+            || (!data.top && old.is_none_or(|s| s.submitted.is_none()))
             || old.and_then(|s| s.for_list(list)).and_then(|g| bottom(g)) != bottom(&data);
         let replacement = old.is_some_and(|s| {
             s.top != data.top
@@ -2188,9 +2196,10 @@ impl Recordings {
         if let Some(s) = old {
             self.prior.extend(s.readers().cloned());
         }
-        let g = m.entry(at).or_insert_with(Versions::new).record_on(data, replacement, list);
+        let g = m.entries.entry(at).or_insert_with(Versions::new).record_on(data, replacement, list);
         self.writes.push((at, g));
         if changed {
+            m.dirty(at);
             BOTTOMS.fetch_add(1, Ordering::Release);
         }
         #[cfg(feature = "diagnostics")]
@@ -2211,10 +2220,11 @@ impl Recordings {
             let Some(m) = guard.as_mut() else { return };
             let mut any_changed = false;
             for (dest, g) in &self.writes {
-                let Some(s) = m.get_mut(dest) else { continue };
+                let Some(s) = m.entries.get_mut(dest) else { continue };
                 // Submission changes the default for foreign lists and may also
                 // remove pending writers from superseded allocations.
-                let changed = s.submitted.as_ref().and_then(|p| bottom(p)) != bottom(g)
+                let changed = s.foreign_first_bottom()
+                    || s.submitted.as_ref().and_then(|p| bottom(p)) != bottom(g)
                     || s.pending.iter().any(|p| p.allocation < g.allocation && bottom(p) != bottom(g));
                 let Some((submission, previous)) = s.submit(g, replay) else { continue };
                 change_uncompacted(previous.as_deref(), Some(g));
@@ -2222,7 +2232,10 @@ impl Recordings {
                     unshow(*dest, &mut shown);
                 }
                 old.extend(previous);
-                any_changed |= changed;
+                if changed {
+                    m.dirty(*dest);
+                    any_changed = true;
+                }
                 if g.top {
                     remakes.push(Remake { dest: *dest, generation: g.clone(), submission });
                 }
@@ -2249,18 +2262,26 @@ impl Drop for Recordings {
             let mut guard = map();
             let Some(m) = guard.as_mut() else { return };
             for (at, g) in self.writes.iter().rev() {
-                let Some(s) = m.get_mut(at) else { continue };
+                let Some(s) = m.entries.get_mut(at) else { continue };
                 let before = s.for_list(g.list).and_then(|p| bottom(p));
+                // Even a hidden writer can be the last reason this bucket is
+                // scoped to one list. Cancelling it can restore sharing.
+                let divergent = bottom(g) != s.submitted.as_ref().and_then(|p| bottom(p));
                 // self.writes still owns the removed generation.
                 if s.take_pending(g).is_none() {
                     continue;
                 }
-                if s.latest().is_none() {
+                let empty = s.latest().is_none();
+                let first = s.foreign_first_bottom();
+                if empty {
                     m.remove(at);
                 }
-                if (!g.top && m.get(at).is_none_or(|v| v.submitted.is_none()))
+                if first || divergent
                     || before != m.get(at).and_then(|v| v.for_list(g.list)).and_then(|p| bottom(p))
                 {
+                    if !empty {
+                        m.dirty(*at);
+                    }
                     BOTTOMS.fetch_add(1, Ordering::Release);
                 }
             }
@@ -2327,10 +2348,11 @@ struct LiveGpu {
     slab: Arc<LiveSlab>,
     table_gpu: u64,
     offsets_gpu: u64,
+    entries: usize,
 }
 
-fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
-    let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
+fn reserve_live_table(entries: usize) -> Option<LiveGpu> {
+    let (offsets_at, total) = live_table_layout(entries * 2, entries);
     let existing = {
         let mut pool = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = pool.current.as_mut()
@@ -2398,23 +2420,39 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             (slab, 0)
         }
     };
-    // SAFETY: `[slice_at, slice_at + total)` is exclusively carved inside `slab.data`.
-    unsafe {
-        let base_ptr = slab.data.add(slice_at as usize);
-        if table.is_empty() {
-            std::ptr::write_bytes(base_ptr, 0, 16);
-        } else {
-            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), base_ptr, table.len() * 8);
-        }
-        let offsets_ptr = base_ptr.add(offsets_at as usize);
-        if offsets.is_empty() {
-            std::ptr::write_bytes(offsets_ptr, 0, 16);
-        } else {
-            std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), offsets_ptr, offsets.len() * 4);
+    let base_gpu = slab.gpu + slice_at;
+    Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at, entries })
+}
+
+impl LiveGpu {
+    /// Write the whole table or one chunk into an exclusively owned slice.
+    fn write(&mut self, start: usize, table: &[u64], offsets: &[u32]) {
+        assert_eq!(table.len(), offsets.len() * 2);
+        assert!(start <= self.entries && offsets.len() <= self.entries - start);
+        assert!(!table.is_empty() || self.entries == 0);
+        let t = (self.table_gpu - self.slab.gpu) as usize + 16 * start;
+        let o = (self.offsets_gpu - self.slab.gpu) as usize + 4 * start;
+        debug_assert!(t + size_of_val(table).max(16) <= (self.offsets_gpu - self.slab.gpu) as usize);
+        debug_assert!(o + if offsets.is_empty() { 16 } else { size_of_val(offsets) } <= self.slab.cap as usize);
+        // SAFETY: reserve_live_table exclusively carves the two arrays and
+        // pads both even when empty. The source is separate CPU storage.
+        // An existing slice is revisited only after the last list lets go.
+        unsafe {
+            if table.is_empty() {
+                std::ptr::write_bytes(self.slab.data.add(t), 0, 16);
+                std::ptr::write_bytes(self.slab.data.add(o), 0, 16);
+            } else {
+                std::ptr::copy_nonoverlapping(table.as_ptr().cast(), self.slab.data.add(t), size_of_val(table));
+                std::ptr::copy_nonoverlapping(offsets.as_ptr().cast(), self.slab.data.add(o), size_of_val(offsets));
+            }
         }
     }
-    let base_gpu = slab.gpu + slice_at;
-    Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at })
+}
+
+fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
+    let mut gpu = reserve_live_table(offsets.len())?;
+    gpu.write(0, table, offsets);
+    Some(gpu)
 }
 
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
@@ -2428,11 +2466,10 @@ struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
     entries: u32,
-    gpu: Option<LiveGpu>,
+    gpu: Option<Arc<LiveGpu>>,
     holds: Arc<Holds>,
-    ranges: Arc<Vec<Arc<Range>>>,
-    awaited: Vec<Awaited>,
-    settled: std::sync::Once,
+    chunks: Vec<ChunkRef>,
+    pending: Option<Arc<Settlement>>,
 }
 // SAFETY: D3D12 objects are free-threaded. Awaited entries belong to
 // just one list and are patched once, before its first execution.
@@ -2445,6 +2482,13 @@ struct Awaited {
     title: u64,
     build: u64,
     previous: u64,
+}
+
+/// Submission needs only this list of uncertain entries and the GPU slice.
+/// Capturing the Live would pin every CPU chunk until command-list reset.
+struct Settlement {
+    awaited: Vec<Awaited>,
+    settled: std::sync::Once,
 }
 
 /// The instance shader uses lower_bound and tests the name alone. Zeroing
@@ -2466,8 +2510,23 @@ fn hide_unbuilt(awaited: &[Awaited], mut submitted: impl FnMut(&Awaited) -> bool
 }
 
 impl Live {
-    fn settle(&self) {
-        let Some(gpu) = &self.gpu else { return };
+    fn awaited(&self) -> &[Awaited] {
+        self.pending.as_ref().map_or(&[], |p| &p.awaited)
+    }
+
+    fn settlement(&self) -> Option<impl Fn() + Send + 'static + use<>> {
+        let pending = self.pending.as_ref()?.clone();
+        let gpu = self.gpu.as_ref()?.clone();
+        Some(move || pending.settle(&gpu))
+    }
+}
+
+impl Settlement {
+    fn new(awaited: Vec<Awaited>) -> Option<Arc<Self>> {
+        (!awaited.is_empty()).then(|| Arc::new(Self { awaited, settled: std::sync::Once::new() }))
+    }
+
+    fn settle(&self, gpu: &LiveGpu) {
         self.settled.call_once(|| {
             let guard = map_read();
             let submitted = |a: &Awaited| {
@@ -2523,7 +2582,7 @@ impl<T> LiveCache<T> {
     fn put(&mut self, at: u64, scope: Option<u64>, live: Arc<T>) -> Vec<Arc<T>> {
         let mut old = Vec::new();
         if self.at != at {
-            if at < self.at {
+            if generation_before(at, self.at) {
                 // Made from an older map than one kept: not kept.
                 return old;
             }
@@ -2552,6 +2611,12 @@ impl<T> LiveCache<T> {
 /// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
 static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
 
+/// A reader cannot span half the u64 generation space. Preserve order
+/// across a wrap, including for a late publication from the previous lap.
+fn generation_before(a: u64, b: u64) -> bool {
+    (a.wrapping_sub(b) as i64) < 0
+}
+
 /// A change of bottom levels can be followed by a long gap with no top-level
 /// builds. No list can reuse the old tables then, but the cache still holds
 /// their position ranges, slab leases and sparse spans. Retire them only if
@@ -2561,10 +2626,11 @@ fn take_stale_tables<T>(
     current: u64,
     previous: &AtomicU64,
 ) -> Option<LiveCache<T>> {
-    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    let prev = previous.swap(current, Ordering::Relaxed);
+    let cutoff = if generation_before(prev, current) { prev } else { current };
     // Skip a busy cache. In particular a rebuild can be uploading a table.
     let mut kept = cache.try_write().ok()?;
-    if kept.at >= cutoff || (kept.shared.is_none() && kept.scoped.iter().all(Option::is_none)) {
+    if !generation_before(kept.at, cutoff) || (kept.shared.is_none() && kept.scoped.iter().all(Option::is_none)) {
         return None;
     }
     let empty = LiveCache {
@@ -2653,7 +2719,11 @@ fn idle_sweeps_drain_retired_live_slabs_after_the_last_list() {
 /// The bottom levels alive now ([`Live`]): one made while no bottom level changed since that
 /// `list` may use, else made here (the map is locked for the reading of its entries only).
 fn live(list: u64) -> Arc<Live> {
-    live_with(list, &LIVE, upload_live_tables)
+    if crate::cpu_opts::rt_live_chunked() {
+        live_chunks::chunked(list, &LIVE, reserve_live_table)
+    } else {
+        live_with(list, &LIVE, upload_live_tables)
+    }
 }
 
 fn live_with(
@@ -2667,14 +2737,28 @@ fn live_with(
     }
     // Snapshot MAP without holding `LIVE.write()` so concurrent TLAS readers
     // and off-lock `upload_live_tables` allocations never stall each other.
-    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited) = {
+    let (at, mut live) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some(live) = cache.read().unwrap_or_else(|e| e.into_inner()).get(at, list) {
             return live;
         }
+        (at, flat_snapshot(list, m.as_ref()))
+    };
+    live.gpu = upload(&live.table, &live.offsets).map(Arc::new);
+    #[cfg(not(feature = "diagnostics"))]
+    if live.gpu.is_some() {
+        live.table = Vec::new();
+        live.offsets = Vec::new();
+    }
+    publish_live(cache, list, at, Arc::new(live))
+}
+
+/// Full walk kept as the opt-out and as an independent snapshot oracle.
+fn flat_snapshot(list: u64, m: Option<&Structures>) -> Live {
+    let (scoped, table, offsets, buffers, ranges, leases, spans, awaited) = {
         let mut scoped = false;
-        let cap = m.as_ref().map_or(0, BTreeMap::len);
+        let cap = m.map_or(0, |m| m.len());
         let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
         let mut offsets: Vec<u32> = Vec::with_capacity(cap);
         let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
@@ -2685,11 +2769,11 @@ fn live_with(
         let mut leases: Vec<Arc<Lease>> = Vec::new();
         let mut spans: Vec<Arc<Span>> = Vec::new();
         let mut awaited = Vec::new();
-        if let Some(m) = m.as_ref() {
+        if let Some(m) = m {
             // Single pass directly into output vectors, deduplicating slab
             // ID3D12Resources by raw COM pointer BEFORE cloning (avoids thousands
             // of redundant COM AddRef/Release + Arc refcount bounces per BLAS update).
-            for (&a, versions) in m {
+            for (&a, versions) in m.iter() {
                 if !scoped && !versions.pending.is_empty() {
                     let submitted = versions.submitted.as_ref().and_then(|g| bottom(g));
                     scoped = versions.pending.iter().any(|g| bottom(g) != submitted);
@@ -2723,23 +2807,22 @@ fn live_with(
                 }
             }
         }
-        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited)
+        (scoped, table, offsets, buffers, ranges, leases, spans, awaited)
     };
     let entries = (table.len() / 2) as u32;
-    let gpu = upload(&table, &offsets);
-    #[cfg(not(feature = "diagnostics"))]
-    let (table, offsets) = if gpu.is_some() { (Vec::new(), Vec::new()) } else { (table, offsets) };
-    let live = Arc::new(Live {
+    Live {
         list: scoped.then_some(list),
         table,
         offsets,
         entries,
-        gpu,
-        ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
-        awaited,
-        settled: std::sync::Once::new(),
-    });
+        gpu: None,
+        holds: Arc::new(vec![Arc::new(Pins { buffers, leases, spans, ranges })]),
+        chunks: Vec::new(),
+        pending: Settlement::new(awaited),
+    }
+}
+
+fn publish_live(cache: &std::sync::RwLock<LiveCache<Live>>, list: u64, at: u64, live: Arc<Live>) -> Arc<Live> {
     let old = {
         let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = kept.get(at, list) {
@@ -2775,10 +2858,10 @@ fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
         && let Some(res) = &gpu.slab.resource
     {
         list.keep(res);
-        // Hold the `Arc<LiveSlab>` for the list's GPU lifetime so `LiveSlabPool`
-        // only rewinds slabs once `Arc::strong_count == 1`.
-        if list.first(Arc::as_ptr(&gpu.slab) as usize) {
-            list.hold(Box::new(gpu.slab.clone()));
+        // Keep this exact slice until reset. This pins the slab too, and
+        // prevents even a single chunk being rewritten under a GPU reader.
+        if list.first(Arc::as_ptr(gpu) as usize) {
+            list.hold(Box::new(gpu.clone()));
         }
         return Some([gpu.table_gpu, gpu.offsets_gpu]);
     }
@@ -2792,7 +2875,7 @@ fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
         std::ptr::copy_nonoverlapping(live.table.as_ptr(), data.cast(), live.table.len());
         std::ptr::copy_nonoverlapping(live.offsets.as_ptr(), data.add(offsets_at).cast(), live.offsets.len());
         // Scratch uploads cannot be patched at submission. Keep only certain entries.
-        hide_unbuilt(&live.awaited, |_| false, |i, key| {
+        hide_unbuilt(live.awaited(), |_| false, |i, key| {
             data.cast::<[u64; 2]>().add(i).write([key, 0]);
         });
     }
@@ -2800,24 +2883,28 @@ fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
 }
 
 /// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
-/// they lie in, each once (the arena's [`Block`], the [`Slab`]s), the prebuilt ones'
+/// they lie in, once per chunk (the arena's [`Block`], the [`Slab`]s), the prebuilt ones'
 /// ranges ([`Lease`]) and the spans of the others' bytes in a reserved block ([`Span`]), so
 /// that no buffer a top level's instances may name is released, no slab range is another
 /// structure's, and no chunk of a bottom level's memory is unmapped, while the top level stands
 /// or a list that built or used it is not reset (a top-level build may read its bottom levels).
 /// (A range of the arena is the title's to hand out again, by its own order.)
-struct Holds {
-    #[allow(dead_code)]
+type Holds = Vec<Arc<Pins>>;
+
+/// Lifetime-only ownership. A standing TLAS retains the position ranges
+/// with their leases, never the snapshot's CPU table or upload slice.
+#[derive(Default)]
+#[allow(dead_code)]
+struct Pins {
     buffers: Vec<ID3D12Resource>,
-    #[allow(dead_code)]
     leases: Vec<Arc<Lease>>,
-    #[allow(dead_code)]
     spans: Vec<Arc<Span>>,
+    ranges: Vec<Arc<Range>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Holds {}
+unsafe impl Send for Pins {}
 // SAFETY: as above.
-unsafe impl Sync for Holds {}
+unsafe impl Sync for Pins {}
 
 /// Hold one complete generation per recording, including the instance array,
 /// position ranges, leases and spans. Never deduplicate by a reusable GPU VA.
@@ -3789,7 +3876,7 @@ impl Drop for Remake {
         let mut handles = Vec::new();
         {
             let mut map = map();
-            let Some(v) = map.as_mut().and_then(|m| m.get_mut(&self.dest)) else { return };
+            let Some(v) = map.as_mut().and_then(|m| m.entries.get_mut(&self.dest)) else { return };
             let g = &self.generation;
             if !v.publish(g, self.submission) {
                 return;
@@ -4075,22 +4162,6 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory (VEH-guarded in-place copy first to avoid
-/// `ReadProcessMemory` kernel transitions in hot RT build jobs).
-#[inline]
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
-        return None;
-    }
-    let mut v = T::default();
-    // SAFETY: `v` is plain data of that many bytes; `copy_known` is VEH-guarded.
-    if crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>()) {
-        return Some(v);
-    }
-    let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
-}
-
 /// One structure of a call, as the host builds it.
 struct Job {
     dest: u64,
@@ -4148,6 +4219,9 @@ struct Job {
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
+    if descs.is_null() || (descs as u64).checked_add(count * 80).is_none() {
+        return;
+    }
     if off() {
         ready();
         answer_off(list, count, descs as u64);
@@ -4383,10 +4457,18 @@ fn scratch_range(sorted: &[u64], at: u64, left: u64) -> u64 {
 /// then the info type). Asks of another type are counted and not answered (the first of each
 /// type said once).
 fn post_asks(d: u64) -> Vec<u64> {
-    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+    // An unaligned header, then the required 12 bytes of each 16-byte
+    // record. Never use a wrapping address or read the last record's pad.
+    let Some([n, _, lo, hi]) = d.checked_add(0x30).and_then(read::<[u32; 4]>) else { return Vec::new() };
+    let at = u64::from(lo) | (u64::from(hi) << 32);
+    if at == 0 {
+        return Vec::new();
+    }
     let mut asks = Vec::new();
     for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+        let Some(record) = at.checked_add(p * 16) else { break };
+        let Some([lo, hi, kind]) = read::<[u32; 3]>(record) else { continue };
+        let dest = u64::from(lo) | (u64::from(hi) << 32);
         if dest == 0 {
             continue;
         }
@@ -4458,7 +4540,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // (the description's index, its address, its destination)
     let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
         .filter_map(|i| {
-            let d = descs as u64 + i * 48;
+            let d = (descs as u64).checked_add(i * 48)?;
             read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
         })
         .collect();
@@ -4540,7 +4622,7 @@ impl Drop for Landed {
             let Some(m) = guard.as_mut() else { return };
             let active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
             for c in &self.0 {
-                let Some(v) = m.get_mut(&c.name) else { continue };
+                let Some(v) = m.entries.get_mut(&c.name) else { continue };
                 let Some(g) = v.standing().filter(|g| g.build == c.from_build) else { continue };
                 // A writer can have sized against g without publishing its
                 // pending generation yet. A title copy can also have pinned
@@ -4560,7 +4642,6 @@ impl Drop for Landed {
                     geom_sig: g.geom_sig,
                     holds: None,
                     range: g.range.clone(),
-                    ranges: None,
                     compactable: false,
                     title_build_frame: None,
                     auto_compacted: true,
@@ -4570,6 +4651,7 @@ impl Drop for Landed {
                 };
                 let old = v.land(c.from_build, data).expect("same standing build under MAP");
                 change_uncompacted(Some(&old), v.submitted.as_deref());
+                m.dirty(c.name);
                 from += old.size;
                 to += c.size;
                 replaced.push(old);
@@ -4943,7 +5025,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 geom_sig,
                 holds,
                 range: range.clone(),
-                ranges: from.ranges.clone(),
                 compactable,
                 title_build_frame: None,
                 auto_compacted: from.auto_compacted,
@@ -5117,7 +5198,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     // local until all geometries pass validation.
     let mut copies = GeometryCopies::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        let Some(address) = at.checked_add(i * 56) else { return refuse(Refusal::Unreadable) };
+        match geometry(address, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
@@ -6103,7 +6185,7 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
     let mut rejected: smallvec::SmallVec<[AcceptedBuild<'_>; 2]> = smallvec::SmallVec::new();
     {
         let mut guard = map();
-        let m = guard.get_or_insert_with(BTreeMap::new);
+        let m = guard.get_or_insert_with(Structures::default);
         for mut b in accepted.drain(..) {
             if !still_previous(m, b.dest, b.previous) {
                 rejected.push(b);
@@ -6395,9 +6477,7 @@ fn record_jobs(
                     continue;
                 }
             }
-            let (holds, ranges) = instances.map_or((None, None), |t| {
-                (Some(t.live.holds.clone()), Some(t.live.ranges.clone()))
-            });
+            let holds = instances.map(|t| t.live.holds.clone());
             let instance_descs = instances.map_or(0, |t| t.gpu);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
@@ -6505,7 +6585,6 @@ fn record_jobs(
                     geom_sig,
                     holds,
                     range,
-                    ranges,
                     compactable: compactable_after_build(flags, updating, false),
                     title_build_frame: (!rehydrate).then(crate::frame::current),
                     auto_compacted: false,
@@ -6595,9 +6674,8 @@ fn record_jobs(
         let (source, bias) = job.instances.unwrap();
         let array = job.array.as_ref().unwrap();
         let addresses = table.addresses;
-        if bound_table != Some(addresses) && !table.live.awaited.is_empty() && table.live.gpu.is_some() {
-            let live = table.live.clone();
-            l.defer_host(move || live.settle());
+        if bound_table != Some(addresses) && let Some(settle) = table.live.settlement() {
+            l.defer_host(settle);
         }
         let (first, synchronize) = instances_prepared.push(array.at, passes);
         if first {
@@ -6870,25 +6948,40 @@ struct BuildBatch {
     top: Option<bool>,
     results: BTreeMap<u64, u64>,
     scratch: BTreeMap<u64, u64>,
+    sorted: Option<crate::barriers::RtBuildRanges>,
     max_concurrent_builds: u32,
 }
 
 impl BuildBatch {
     /// The serial diagnostic (#1568) takes precedence over the host limit.
     fn configured(limit: u32, serial: bool) -> Self {
-        Self { max_concurrent_builds: if serial { 1 } else { limit }, ..Self::default() }
+        Self::with_policy(limit, serial, crate::cpu_opts::barriers_sorted_rt())
+    }
+
+    fn with_policy(limit: u32, serial: bool, sorted: bool) -> Self {
+        Self {
+            max_concurrent_builds: if serial { 1 } else { limit },
+            sorted: sorted.then(crate::barriers::RtBuildRanges::default),
+            ..Self::default()
+        }
     }
 
     /// Adds a build and says whether a UAV barrier must precede it.
     fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
         let scratch_end = scratch.saturating_add(scratch_size.max(1));
+        let builds = self.sorted.as_ref().map_or(self.results.len(), |r| r.builds());
+        let split = (self.max_concurrent_builds != 0 && builds >= self.max_concurrent_builds as usize)
+            || self.top.is_some_and(|old| old != top);
+        self.top = Some(top);
+        if let Some(ranges) = &mut self.sorted {
+            return ranges.prepare_blas_batch([(dest, dest_end), (scratch, scratch_end)], split);
+        }
         let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
             ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
         };
         // Disjoint destinations give exactly one entry per build since the last wait.
-        let barrier = (self.max_concurrent_builds != 0 && self.results.len() >= self.max_concurrent_builds as usize)
-            || self.top.is_some_and(|old| old != top)
+        let barrier = split
             || overlaps(&self.results, dest, dest_end)
             || overlaps(&self.scratch, scratch, scratch_end)
             || overlaps(&self.results, scratch, scratch_end)
@@ -6897,7 +6990,6 @@ impl BuildBatch {
             self.results.clear();
             self.scratch.clear();
         }
-        self.top = Some(top);
         self.results.insert(dest, dest_end);
         self.scratch.insert(scratch, scratch_end);
         barrier
@@ -6963,6 +7055,31 @@ mod build_batch_tests {
         scratch_range,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn unaligned_post_asks_preserve_full_addresses_order_limit_and_reject_wrap() {
+        let mut descriptor = [0u8; 81];
+        let mut records = [0u8; 17 * 16 + 1];
+        let d = descriptor[1..].as_ptr() as u64;
+        descriptor[49..53].copy_from_slice(&u32::MAX.to_le_bytes());
+        descriptor[57..65].copy_from_slice(&(records[1..].as_ptr() as u64).to_le_bytes());
+        let mut expected = Vec::new();
+        for (i, record) in records[1..].chunks_exact_mut(16).enumerate() {
+            if i == 7 { continue; }
+            let dest = 0x1_0000_0000u64 + i as u64 * 256;
+            record[..8].copy_from_slice(&dest.to_le_bytes());
+            let compact = super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
+            record[8..12].copy_from_slice(&compact.0.to_le_bytes());
+            record[12..].fill(0xff);
+            if i < 16 { expected.push(dest); }
+        }
+        assert_eq!(super::post_asks(d), expected);
+        for at in [0, u64::MAX - 7, u64::MAX] {
+            descriptor[57..65].copy_from_slice(&at.to_le_bytes());
+            assert!(super::post_asks(d).is_empty());
+            assert!(super::post_asks(at).is_empty());
+        }
+    }
 
     #[test]
     fn decode_sharing_checks_the_full_view_and_every_shader_constant() {
@@ -7056,6 +7173,36 @@ mod build_batch_tests {
         let mut plain = BuildBatch::configured(0, false);
         assert!(!plain.push(false, 0x1000, 0x100, 0x8000, 0x100));
         assert!(!plain.push(false, 0x1100, 0x100, 0x8100, 0x100));
+    }
+
+    #[test]
+    fn sorted_rt_waits_match_both_legacy_maps_through_spills_and_limits() {
+        let mut seed = 0x8756_1ad5_8842_002bu64;
+        for (limit, serial) in [(0, false), (4, false), (17, false), (0, true)] {
+            let mut legacy = BuildBatch::with_policy(limit, serial, false);
+            let mut sorted = BuildBatch::with_policy(limit, serial, true);
+            for step in 0..32_768u64 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let dest = 0x4000 + (step % 128) * 512;
+                let scratch = 0x1000_0000 + (step % 128) * 512;
+                let (d, n, s, m) = match seed >> 60 {
+                    0 => (scratch - 511, 1, dest, 1),
+                    1 => (dest, 1, dest, 100),
+                    2 => (u64::MAX, 0, u64::MAX, 0),
+                    3 => (u64::MAX - 8, 256, scratch, 0),
+                    4 => (dest, 0, scratch - 256, 512),
+                    5 => (dest, 512, scratch - 512, 512),
+                    _ => (dest, 256, scratch, 256),
+                };
+                let top = (step / 127) % 2 == 1;
+                assert_eq!(
+                    sorted.push(top, d, n, s, m),
+                    legacy.push(top, d, n, s, m),
+                    "step {step} at limit {limit} (serial={serial})"
+                );
+                assert_eq!(sorted.sorted.as_ref().unwrap().builds(), legacy.results.len());
+            }
+        }
     }
 
     #[test]
@@ -10061,7 +10208,7 @@ mod prebuilt_tests {
             let old = lease(device, 1024, false);
             let record = |data| {
                 let mut batch = Recordings::default();
-                batch.put(map().get_or_insert_with(BTreeMap::new), NAME, 31, data);
+                batch.put(map().get_or_insert_with(Default::default), NAME, 31, data);
                 batch
             };
             let first = record(source(old.clone()));
@@ -10113,8 +10260,9 @@ mod prebuilt_tests {
             drop(g);
             {
                 let mut guard = map();
-                let m = guard.get_or_insert_with(BTreeMap::new);
-                assert!(m.insert(NAME, v).is_none());
+                let m = guard.get_or_insert_with(Default::default);
+                assert!(m.entries.insert(NAME, v).is_none());
+                m.dirty(NAME);
                 change_uncompacted(None, m[&NAME].submitted.as_deref());
             }
             check_count(1);
@@ -10211,7 +10359,7 @@ mod prebuilt_tests {
             let record = |at, list| {
                 let mut r = Recordings::default();
                 let s = source(lease(device, 1024, false));
-                r.put(map().get_or_insert_with(BTreeMap::new), at, list, s);
+                r.put(map().get_or_insert_with(Default::default), at, list, s);
                 r
             };
             let [runs, reset, late] = [NAME, NAME + 256, NAME + 512];
@@ -10228,24 +10376,28 @@ mod prebuilt_tests {
                     resource: None, data: words.as_mut_ptr().cast(), gpu: 0x1000,
                     cap: words.len() as u64 * 8, bytes: None,
                 });
-                Some(LiveGpu { slab, table_gpu: 0x1010, offsets_gpu: 0x1010 })
+                Some(LiveGpu { slab, table_gpu: 0x1010, offsets_gpu: 0x1010, entries: table.len() / 2 })
             });
             assert_eq!(live.list, Some(24));
-            let index = |name| 2 + 2 * live.awaited.iter().find(|a| a.title == name).unwrap().entry;
+            let index = |name| 2 + 2 * live.awaited().iter().find(|a| a.title == name).unwrap().entry;
             let (a, b, c) = (index(runs), index(reset), index(late));
             // The TLAS owns Holds (including sparse spans) independently of
             // the upload, its cache, and the BLAS writer's list.
             let mut tlas = structure(&first.writes[0].1.resource, 0x8000, true);
             tlas.holds = Some(live.holds.clone());
             let pinned = Arc::downgrade(&live.holds);
+            let snapshot = Arc::downgrade(&live);
+            let settle = live.settlement().unwrap();
+            drop((live, cache));
+            assert!(snapshot.upgrade().is_none(), "deferred work must release the CPU snapshot");
             first.submit();
             drop(cancelled);
             let replacement = record(reset, 25);
             replacement.submit();
-            live.settle();
+            settle();
             delayed.submit();
-            live.settle();
-            drop((live, cache, first, delayed, replacement));
+            settle();
+            drop((settle, first, delayed, replacement));
             assert_eq!(words[a], runs);
             assert_eq!(words[a + 1], old.upgrade().unwrap().gpu);
             assert_eq!(&words[b..b + 2], &[runs, 0]);
@@ -10322,13 +10474,24 @@ mod prebuilt_tests {
     fn a_top_level_recorded_after_landing_names_the_new_range_and_holds_its_lease() {
         with_copy(|_access, copies| {
             let cache = RwLock::new(LiveCache::new());
-            let before = live_with(3, &cache, |_, _| None);
+            let read = || {
+                if crate::cpu_opts::rt_live_chunked() {
+                    live_chunks::chunked(3, &cache, |_| None)
+                } else {
+                    live_with(3, &cache, |_, _| None)
+                }
+            };
+            let before = read();
+            let old = copies[0].old.clone();
             let new = copies[0].new.clone();
             drop(Landed(copies));
-            let after = live_with(3, &cache, |_, _| None);
+            let after = read();
             assert!(!Arc::ptr_eq(&before, &after));
+            assert!(before.table.chunks_exact(2).any(|pair| pair == [NAME, old.gpu]));
+            assert_eq!(before.offsets, after.offsets);
+            assert!(!after.holds.iter().flat_map(|p| &p.leases).any(|l| Arc::ptr_eq(l, &old)));
             assert!(after.table.chunks_exact(2).any(|pair| pair == [NAME, new.gpu]));
-            assert!(after.holds.leases.iter().any(|l| Arc::ptr_eq(l, &new)));
+            assert!(after.holds.iter().flat_map(|p| &p.leases).any(|l| Arc::ptr_eq(l, &new)));
         });
     }
 
@@ -10612,7 +10775,6 @@ mod cpu_overhaul_tests {
             geom_sig: 0,
             holds: None,
             range: None,
-            ranges: None,
             compactable: false,
             title_build_frame: None,
             auto_compacted: false,
@@ -10657,7 +10819,7 @@ mod cpu_overhaul_tests {
         let (ours, other, copier) = (0x7A5E_0001u64, 0x7A5E_0002, 0x7A5E_0003);
         let submit_on = |at: u64, gpu: u64, replacement: bool| {
             let mut guard = map();
-            let v = guard.get_or_insert_with(BTreeMap::new).entry(at).or_insert_with(Versions::new);
+            let v = guard.get_or_insert_with(Default::default).entries.entry(at).or_insert_with(Versions::new);
             let g = v.record_on(structure(&resource, gpu, false), replacement, other);
             v.submit(&g, false).unwrap();
             g.build
@@ -10755,7 +10917,7 @@ mod cpu_overhaul_tests {
         let (old_title, new_title) = (0x7A5E_0000_B000u64, 0x7A5E_0000_C000);
         let make = |title: u64| {
             let mut guard = map();
-            let v = guard.get_or_insert_with(BTreeMap::new).entry(title).or_insert_with(Versions::new);
+            let v = guard.get_or_insert_with(Default::default).entries.entry(title).or_insert_with(Versions::new);
             let g = v.record_on(structure(&resource, title, true), false, 0x7A5E_0004);
             v.submit(&g, false).unwrap();
             g

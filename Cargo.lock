@@ -241,17 +241,21 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "larp"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "iced-x86",
  "larp-core",
  "larp-game",
  "larp-gpu",
  "larp-hle",
  "larp-loader",
+ "larp-modman",
+ "larp-pack",
  "larp-pe",
+ "larp-recomp",
  "larp-shader",
  "larp-tracy",
  "larp-ultrawide",
@@ -259,7 +263,18 @@ dependencies = [
  "mimalloc",
  "tracing",
  "walkdir",
+ "windows",
  "windows-sys",
+]
+
+[[package]]
+name = "larp-archive"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "larp-shader-pack",
+ "memchr",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -270,6 +285,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]
@@ -307,6 +323,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "larp-core",
  "larp-formats",
  "larp-overlay",
  "larp-pipeline",
@@ -359,6 +376,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-modman"
+version = "0.1.0"
+
+[[package]]
 name = "larp-opus"
 version = "0.1.0"
 dependencies = [
@@ -370,6 +391,17 @@ name = "larp-overlay"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+]
+
+[[package]]
+name = "larp-pack"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "larp-archive",
+ "larp-shader-pack",
+ "windows-sys",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -392,7 +424,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-recomp"
+version = "0.1.0"
+
+[[package]]
 name = "larp-shader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "larp-tracy",
+ "thiserror",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "larp-shader-pack"
 version = "0.1.0"
 dependencies = [
  "blake3",
@@ -417,6 +465,13 @@ name = "larp-ultrawide"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
+]
+
+[[package]]
+name = "larp-wide"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

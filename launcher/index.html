@@ -12,12 +12,21 @@
   <div id="boot-splash" class="boot-splash" aria-hidden="true" data-tauri-drag-region>
     <div class="boot-splash-lockup">
       <svg class="boot-splash-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="124" height="124" aria-hidden="true">
-        <g class="mark" fill="var(--accent, #34d399)">
-          <mask id="leek-splash-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
-            <rect width="256" height="256" fill="white"/>
-            <path fill="black" class="dawn-feather" d="M68 58h36v106h84v34H68V58zm62 84l58-84h-40l-34 52v32h16z"/>
-          </mask>
-          <rect mask="url(#leek-splash-cut)" class="dawn-sky" x="12" y="12" width="232" height="232" rx="52"/>
+        <rect class="dawn-sky" x="12" y="12" width="232" height="232" rx="54" fill="var(--surface, #171a20)" stroke="var(--border-strong, #373f4d)" stroke-width="6"/>
+        <path class="dawn-sky" d="M66 15h124c28 0 51 23 51 51v26C168 72 104 98 15 144V66c0-28 23-51 51-51z" fill="#fff" fill-opacity="0.035"/>
+        <g class="dawn-feather">
+          <g stroke="var(--fg-muted, #9aa1ad)" stroke-width="4.5" stroke-linecap="round" opacity="0.72">
+            <path d="M65 189c-9 8-15 15-19 23"/>
+            <path d="M72 195c-7 9-11 16-13 24"/>
+            <path d="M60 183c-10 5-17 9-23 13"/>
+          </g>
+          <path fill="color-mix(in srgb, var(--accent, #8fbf6a) 74%, #000)" d="M108 136c0-36 8-68 27-93 7 25 9 53 3 81z"/>
+          <path fill="color-mix(in srgb, var(--accent, #8fbf6a) 74%, #000)" d="M122 146c30-2 62-12 89-34-25-6-53-4-79 10z"/>
+          <path fill="var(--accent, #8fbf6a)" d="M106 134c22-34 56-64 96-86-18 38-44 74-76 102z"/>
+          <path d="M119 139c23-29 47-55 71-79" fill="none" stroke="#fff" stroke-opacity="0.28" stroke-width="3.5" stroke-linecap="round"/>
+          <path fill="var(--fg, #f3f4f0)" d="M60 176c-8 10-2 26 12 22 14-4 36-24 60-50-6-10-14-18-24-22-20 22-38 38-48 50z"/>
+          <path d="M72 184c16-14 30-29 45-45" fill="none" stroke="#fff" stroke-opacity="0.52" stroke-width="4" stroke-linecap="round"/>
+          <path fill="var(--accent, #8fbf6a)" fill-opacity="0.4" d="M102 132c8 3 18 12 24 22l8-8c-6-10-16-18-26-22z"/>
         </g>
       </svg>
       <span class="boot-splash-word">LEEK BUILD</span>

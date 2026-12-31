@@ -11,6 +11,7 @@ mod first_run;
 mod hardware;
 mod instance;
 mod mods;
+mod native;
 mod pcsetup;
 mod platform;
 mod process;
@@ -456,9 +457,10 @@ async fn start_process(
     config: Config,
     kind: process::Kind,
     changes: Values,
+    rebuild: Option<bool>,
 ) -> Reply<()> {
     let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || launch_process(app, &state, Some(config), kind, changes))
+    async_runtime::spawn_blocking(move || launch_process(app, &state, Some(config), kind, changes, rebuild.unwrap_or(false)))
         .await.map_err(|e| e.to_string())?
 }
 
@@ -468,10 +470,17 @@ fn launch_process(
     config: Option<Config>,
     kind: process::Kind,
     changes: Values,
+    rebuild: bool,
 ) -> Reply<()> {
-    let quick_play = config.is_none();
+    let mode = if config.is_none() {
+        process::Mode::QuickPlay
+    } else if rebuild {
+        process::Mode::Rebuild
+    } else {
+        process::Mode::Normal
+    };
     guarded_start(state, config, |config| {
-        reply(state.runner.start(app, &state.base, config, kind, changes, quick_play))
+        reply(state.runner.start(app, &state.base, config, kind, changes, mode))
     })
 }
 
@@ -504,6 +513,25 @@ fn guarded_start(
 #[tauri::command]
 fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
     reply(state.runner.stop())
+}
+
+#[tauri::command]
+async fn native_status(larp_exe: PathBuf, cache_dir: PathBuf) -> Reply<native::Status> {
+    async_runtime::spawn_blocking(move || {
+        let root = reply(process::runtime_dir(&larp_exe))?;
+        Ok(native::status(&root, &cache_dir))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn stop_native_preparation(state: State<'_, Launcher>, larp_exe: PathBuf) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _operation = state.operations.try_lock().map_err(|_| "An operation is already running")?;
+        if state.runner.busy() { return Err("An operation is already running".into()); }
+        let root = reply(process::runtime_dir(&larp_exe))?;
+        reply(native::stop_background(&root))
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
@@ -1159,6 +1187,8 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            native_status,
+            stop_native_preparation,
             benchmark_history,
             open_benchmark_run,
             delete_benchmark_run,

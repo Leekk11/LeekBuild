@@ -26,29 +26,32 @@ fn playtest_export_matches_full_and_play_without_writing() {
 
 #[test]
 fn playtest_migrates_legacy_launch_settings_like_gui_without_saving() {
-    for workers in [0, 1, 6, 12] {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let mut cfg = shader_config(root);
-        fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
-        cfg.paths.larp_exe = root.join("larp.exe");
-        cfg.launch.rt = "off".into();
-        cfg.launch.subrender_workers = workers;
-        cfg.launch.rain_fix = false;
-        cfg.rain_fix_default_v090 = false;
-        let path = root.join("launcher-config.json");
-        let original = serde_json::to_vec(&cfg).unwrap();
-        fs::write(&path, &original).unwrap();
-        let saved = Config::read_saved(root).unwrap().unwrap();
-        let dry = playtest_command(saved, Kind::Play, 0x10de).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), original);
-        let mut gui = Config::load(root).unwrap();
-        configure_for_vendor(&mut gui, Kind::Play, Some(0x10de)).unwrap();
-        let live = planned(&LaunchContext, &gui, root, Kind::Play, false).unwrap();
-        assert_eq!(dry.get_program(), live.get_program());
-        assert!(dry.get_args().eq(live.get_args()));
-        assert!(dry.get_envs().eq(live.get_envs()));
-    }
+    // Discovery must not pick up a real core from a shared Cargo target.
+    crate::tests_contract::isolated(|_, _| {}, |_| {
+        for workers in [0, 1, 6, 12] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let mut cfg = shader_config(root);
+            fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
+            cfg.paths.larp_exe = root.join("larp.exe");
+            cfg.launch.rt = "off".into();
+            cfg.launch.subrender_workers = workers;
+            cfg.launch.rain_fix = false;
+            cfg.rain_fix_default_v090 = false;
+            let path = root.join("launcher-config.json");
+            let original = serde_json::to_vec(&cfg).unwrap();
+            fs::write(&path, &original).unwrap();
+            let saved = Config::read_saved(root).unwrap().unwrap();
+            let dry = playtest_command(saved, Kind::Play, 0x10de).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), original);
+            let mut gui = Config::load(root).unwrap();
+            configure_for_vendor(&mut gui, Kind::Play, Some(0x10de)).unwrap();
+            let live = planned(&LaunchContext, &gui, root, Kind::Play, false).unwrap();
+            assert_eq!(dry.get_program(), live.get_program());
+            assert!(dry.get_args().eq(live.get_args()));
+            assert!(dry.get_envs().eq(live.get_envs()));
+        }
+    });
 }
 
 #[test]
@@ -143,6 +146,52 @@ fn title_executable_is_never_the_runner_for_play_or_preparation() {
     for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
         let err = prepare_command(&cfg, root, kind).unwrap_err();
         assert_eq!(err.to_string(), message);
+    }
+}
+
+#[test]
+fn native_uses_the_starter_for_play_and_prepare_and_its_own_shader_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
+    fs::remove_dir(root.join("shader-replace")).unwrap();
+    cfg.launch.engine = "native".into();
+    cfg.launch.perf_overlay = true;
+    cfg.launch.perf_overlay_mode = "compact".into();
+    cfg.launch.nomesh = true;
+    cfg.launch.console = "series-x".into();
+    cfg.launch.prepare_mode = "balanced".into();
+    let err = planned(&LaunchContext, &cfg, root, Kind::Play, false).unwrap_err();
+    assert!(err.to_string().contains("native/leek_native.dll"));
+    fs::create_dir_all(root.join("native/D3D12")).unwrap();
+    for name in ["leek_native.dll", "leek-native.exe", "D3D12/D3D12Core.dll"] {
+        fs::write(root.join("native").join(name), b"fixture").unwrap();
+    }
+    for kind in [Kind::Shaders, Kind::Play] {
+        let child = planned(&LaunchContext, &cfg, root, kind, false).unwrap();
+        assert_eq!(child.get_program(), cfg.paths.larp_exe.as_os_str());
+        assert_eq!(child_env(&child, "LARP_ENGINE"), Some("native".as_ref()));
+        assert_eq!(child_env(&child, "LARP_PERF_OVERLAY"), Some("mini".as_ref()));
+        assert_eq!(child_env(&child, "LARP_SHADER_REPLACE"), None);
+        assert_eq!(child_env(&child, "LARP_CACHE_DIR"), Some(cfg.paths.cache_dir.as_os_str()));
+        assert_eq!(child_env(&child, "LARP_DATA_DIR"), Some(cfg.paths.data_dir.as_os_str()));
+        let args: Vec<_> = child.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(args.windows(2).any(|w| w == ["--console", "series-x"]));
+        if kind == Kind::Play {
+            assert!(args.windows(2).any(|w| w == ["--engine", "native"]));
+            assert!(child_env(&child, "LARP_MNK_BINDINGS").is_some());
+        } else {
+            assert_eq!(args[0], "prepare-shaders");
+            assert!(args.contains(&"--native"));
+            assert!(!args.contains(&"--prepare-mode"));
+        }
+    }
+    assert!(cfg.paths.cache_dir.join("pipelines/pc").is_dir());
+    assert!(!cfg.paths.cache_dir.join("shaders").exists());
+    assert!(!cfg.paths.cache_dir.join("nomesh").exists());
+    for name in ["native/leek_build.exe", "NATIVE/LEEK_BUILD.EXE", "native/leek-native.exe"] {
+        assert!(config::validate_runner_target(&root.join(name)).is_err());
     }
 }
 

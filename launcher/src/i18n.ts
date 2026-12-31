@@ -21,9 +21,12 @@ export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
 type Locale = Exclude<Language, 'auto'>
 type Messages = Readonly<Record<string, string>>
 
+// Keep engine names separate from the Native resolution and input labels.
+const english: Messages = { 'Classic engine': 'Classic', 'Native engine': 'Native' }
+
 // Load only the language the player needs.
 const catalogs: Record<Locale, () => Promise<Messages>> = {
-  en: async () => ({}),
+  en: async () => english,
   'ar': async () => (await import('./locales/ar')).default,
   'zh-CN': async () => (await import('./locales/zh-CN')).default,
   'zh-TW': async () => (await import('./locales/zh-TW')).default,
@@ -40,7 +43,7 @@ const catalogs: Record<Locale, () => Promise<Messages>> = {
 }
 
 let language: Locale = 'en'
-let messages: Messages = {}
+let messages: Messages = english
 let request = 0
 
 export function systemLocale(tags: readonly string[]): Locale {
