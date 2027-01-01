@@ -30,6 +30,7 @@ const PACKAGE: &str = "virage-v0.7.3.post1-win-x64";
 #[allow(dead_code)]
 const SHA256: &str = "6cf62eefc08fa4f4b754e2d645f490c2cffeb32c93f35244c0749e9d197d1423";
 const DISTURBED: &str = "Benchmark was disturbed by background load or window focus loss.";
+#[cfg(test)]
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
 pub const TRACKS: &[&str] = &[
     "virage-reference",
@@ -328,6 +329,7 @@ fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
     );
 }
 
+#[cfg(test)]
 fn download(
     request: reqwest::RequestBuilder,
     cancel: &CancellationToken,

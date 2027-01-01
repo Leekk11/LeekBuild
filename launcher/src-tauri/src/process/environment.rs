@@ -68,6 +68,9 @@ pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
 #[cfg(windows)]
 pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_ENGINE",
+    "LARP_NATIVE_PREPARE_MODE",
+    "LARP_RT_TREE_DISTANCE",
+    "LARP_STEADY_INDIRECT_LIGHT",
     "LARP_LOG",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
@@ -290,6 +293,21 @@ fn build_for_adapter(
     }
     #[cfg(windows)]
     child.env("LARP_ENGINE", &config.launch.engine);
+    if native {
+        child.env("LARP_NATIVE_PREPARE_MODE", &config.launch.prepare_mode);
+        match config.launch.native_rt_tree_distance.as_str() {
+            "1x" => {
+                child.env("LARP_RT_TREE_DISTANCE", "0");
+            }
+            "4x" => {
+                child.env("LARP_RT_TREE_DISTANCE", "4");
+            }
+            _ => {}
+        }
+        if config.launch.native_steady_indirect_light {
+            child.env("LARP_STEADY_INDIRECT_LIGHT", "1");
+        }
+    }
 
     #[cfg(windows)]
     config::validate_path("gameDir", &paths.game_dir)?;

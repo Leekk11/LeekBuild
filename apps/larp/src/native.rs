@@ -422,10 +422,13 @@ impl Native<'_> {
                 std::env::var("LARP_STEADY_INDIRECT_LIGHT").ok().as_deref(),
             ),
         };
+        let prepare_mode = prepare::PrepareMode::from_env();
         let missing = rebuild || !making::missing(folder, &source, &making::STEPS).is_empty();
         let list = list::lists_in(&config.cache_dir.join("pipelines"));
-        let compile =
-            rebuild || missing || !list::has_record(&folder.join(making::LIST)) || !job.is_done();
+        let compile = rebuild
+            || missing
+            || !list::has_record(&folder.join(making::LIST))
+            || !job.is_ready(prepare_mode);
         if compile {
             job.check_room()?;
         }
@@ -458,15 +461,14 @@ impl Native<'_> {
         stop.check()?;
         self.make_program(&program, stop)?;
         stop.check()?;
-        if compile || !job.is_done() {
+        if compile || !job.is_ready(prepare_mode) {
             job.check_room()?;
             let mut other = job.command("native-prepare")?;
             self.around(&mut other, luid);
-            other.arg(std::process::id().to_string()).arg(if rebuild {
-                "rebuild"
-            } else {
-                "update"
-            });
+            other
+                .env(prepare::PREPARE_MODE_ENV, prepare_mode.as_str())
+                .arg(std::process::id().to_string())
+                .arg(if rebuild { "rebuild" } else { "update" });
             stop.worker(
                 &mut other,
                 "Native pipeline compilation",
@@ -485,7 +487,7 @@ impl Native<'_> {
             eprintln!("native: shader preparation finished");
             return Ok(Start::Over(0));
         }
-        self.play(&program, &job, luid, &overlays, stop)
+        self.play(&program, &job, prepare_mode, luid, &overlays, stop)
     }
 
     fn make_program(&self, program: &Path, stop: &Stop) -> Result<()> {
@@ -609,12 +611,22 @@ impl Native<'_> {
         &self,
         program: &Path,
         job: &prepare::Job,
+        prepare_mode: prepare::PrepareMode,
         luid: u64,
         overlays: &str,
         stop: &Stop,
     ) -> Result<Start> {
         let mut run = Command::new(program);
         self.around(&mut run, luid);
+        if prepare_mode != prepare::PrepareMode::Full
+            && !job.is_done()
+            && std::env::var_os("LARP_PC_RENDER_PREPARE").is_none()
+        {
+            // Fast/Balanced already compiled critical compute pipelines; skip leek_native's
+            // own blocking pre-play wait screen so the game starts immediately, and let
+            // `native-later` finish remaining graphics pipelines after play.
+            run.env("LARP_PC_RENDER_PREPARE", "0");
+        }
         run.env("LEEK_MOD_OVERLAYS", overlays);
         configure_fastermp(
             &mut run,
@@ -839,7 +851,11 @@ pub(crate) fn helper() -> Option<i32> {
                 job.program.parent().context("missing Native folder")?,
                 pid.to_string_lossy().parse()?,
             );
-            job.before_play(&stop, mode == Path::new("rebuild"))
+            job.before_play(
+                &stop,
+                mode == Path::new("rebuild"),
+                prepare::PrepareMode::from_env(),
+            )
         }),
         ("native-later", job) => prepare::Job::read(job).and_then(|job| job.behind_the_game()),
         _ => return None,

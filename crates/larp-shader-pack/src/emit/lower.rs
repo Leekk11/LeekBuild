@@ -88,6 +88,34 @@ fn raw_heap_load_guard(s: &mut Shader, c: usize, stride: V, active: Option<V>) -
     }
 }
 
+fn fast_med3<T: Copy>(a: T, b: T, c: T, mut min_max: impl FnMut(bool, T, T) -> T) -> T {
+    let ab = min_max(true, a, b);
+    let bc = min_max(true, b, c);
+    let ca = min_max(true, c, a);
+    let m = min_max(false, ab, bc);
+    min_max(false, m, ca)
+}
+
+#[test]
+fn fast_med3_uses_the_minimum_for_any_nan_input() {
+    let values = [f32::NAN, f32::NEG_INFINITY, -2.0, 0.0, 1.0, f32::INFINITY];
+    for a in values {
+        for b in values {
+            for c in values {
+                let got = fast_med3(a, b, c, |max, x, y| if max { x.max(y) } else { x.min(y) });
+                let mut xyz = [a, b, c];
+                let want = if xyz.iter().any(|x| x.is_nan()) {
+                    a.min(b).min(c)
+                } else {
+                    xyz.sort_by(f32::total_cmp);
+                    xyz[1]
+                };
+                assert!(got == want || got.is_nan() && want.is_nan(), "{xyz:?}: {got} vs {want}");
+            }
+        }
+    }
+}
+
 /// Round to nearest, breaking ties toward positive infinity. Adding 0.5 in
 /// f32 first would round 0.5.next_down() up to 1 and shift odd integers
 /// between 2^23 and 2^24. Keep the original floor for NaN and infinities.
@@ -8377,7 +8405,8 @@ impl<'a> Lower<'a> {
     /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         let c = self.cur;
-        if self.fast_fp() {
+        // `dx.op.legacyF32ToF16` always rounds toward zero (RTZ); only use it directly for RTZ or exact sites.
+        if self.fast_fp() && (rtz || exact) {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -8693,10 +8722,7 @@ impl<'a> Lower<'a> {
                 let t = self.binary(35, x, lo_v);
                 return self.binary(36, t, hi_v);
             }
-            let lo = self.binary(36, a, b);
-            let hi = self.binary(35, a, b);
-            let t = self.binary(36, hi, third);
-            return self.binary(35, lo, t);
+            return fast_med3(a, b, third, |max, x, y| self.binary(if max { 35 } else { 36 }, x, y));
         }
         // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
         if host_float_bits() & 4 != 0 {
@@ -24835,6 +24861,35 @@ mod w1_h4_lowering_tests {
             let bc = finish_bc(l);
             assert_eq!(call_counts(&bc).get("dx.op.binary.i32"), Some(&1), "shift_at folds its own clamp; host_table_dword rawBufferLoad keeps 1");
         });
+    }
+
+    #[test]
+    fn f16_fast_narrowing_respects_rounding_mode() {
+        use crate::emit::f16native::model::emulated;
+
+        for (f, rtz, rne) in [
+            (65536.0f32, 0x7bff, 0x7c00),
+            (-65536.0, 0xfbff, 0xfc00),
+            (1.0 + 3.0 / 2048.0, 0x3c01, 0x3c02),
+            (1.0 - 1.0 / 8192.0, 0x3bff, 0x3c00),
+        ] {
+            assert_eq!(emulated(f.to_bits(), true), rtz);
+            assert_eq!(emulated(f.to_bits(), false), rne);
+        }
+        let cs = StageIo::Cs(ComputeIo { rsrc2: 0, threads: [32, 1, 1] });
+        for (rtz, exact) in [(false, false), (true, false), (false, true)] {
+            with_lower(dummy_native(cs.clone(), false), empty_prog(false), |mut l| {
+                let ptr = l.s.m.global("input", l.s.t.f32, 3);
+                let x = l.s.m.load(l.cur, ptr);
+                let fast = l.fast_fp();
+                let _ = l.f16_bits(x, rtz, "v_cvt_f16_f32", exact);
+                let calls = call_counts(&finish_bc(l));
+                let native = calls.contains_key("dx.op.legacyF32ToF16");
+                if fast {
+                    assert_eq!(native, rtz || exact, "rtz={rtz} exact={exact}");
+                }
+            });
+        }
     }
 
     #[test]

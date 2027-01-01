@@ -25,6 +25,50 @@ use super::Stop;
 
 /// Says for which card, driver, runtime and programs everything was made.
 const DONE: &str = "prepared.txt";
+/// Partial preparation markers for `balanced` (compute + 25% graphics) and `fast` (compute only).
+/// Never replaces `DONE`, so `native-later` still finishes remaining pipelines after play.
+const DONE_BALANCED: &str = "prepared-balanced.txt";
+const DONE_FAST: &str = "prepared-fast.txt";
+/// Selects how much Native pipeline compilation runs before the game starts (`full`, `balanced`, `fast`).
+pub(super) const PREPARE_MODE_ENV: &str = "LARP_NATIVE_PREPARE_MODE";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PrepareMode {
+    #[default]
+    Full,
+    Balanced,
+    Fast,
+}
+
+impl PrepareMode {
+    pub(super) fn parse(raw: Option<&str>) -> Self {
+        match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "fast" => Self::Fast,
+            "balanced" => Self::Balanced,
+            _ => Self::Full,
+        }
+    }
+
+    pub(super) fn from_env() -> Self {
+        Self::parse(std::env::var(PREPARE_MODE_ENV).ok().as_deref())
+    }
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Balanced => "balanced",
+            Self::Fast => "fast",
+        }
+    }
+
+    const fn partial_marker(self) -> Option<&'static str> {
+        match self {
+            Self::Full => None,
+            Self::Balanced => Some(DONE_BALANCED),
+            Self::Fast => Some(DONE_FAST),
+        }
+    }
+}
 /// Held open by the process that makes the rest behind the game, and the file that asks it to stop.
 const LOCK: &str = "preparing.lock";
 const STOP: &str = "preparing.stop";
@@ -215,9 +259,16 @@ impl Job {
         self.list_paths().any(|path| super::list::has_record(&path))
     }
 
-    /// (Somebody may have emptied the cache since. The game's program looks closer by itself.)
-    pub(super) fn is_done(&self) -> bool {
-        let note = std::fs::read_to_string(self.folder().join(DONE)).unwrap_or_default();
+    fn fingerprint(&self) -> String {
+        format!(
+            "{} {}",
+            name(&self.card, self.folder(), self.steady),
+            self.lists().sum::<u64>()
+        )
+    }
+
+    fn marker_valid(&self, filename: &str) -> bool {
+        let note = std::fs::read_to_string(self.folder().join(filename)).unwrap_or_default();
         let known = note
             .trim()
             .split_once(' ')
@@ -228,6 +279,25 @@ impl Job {
                 .is_ok_and(|list| list.len() > 0)
     }
 
+    /// (Somebody may have emptied the cache since. The game's program looks closer by itself.)
+    pub(super) fn is_done(&self) -> bool {
+        self.marker_valid(DONE)
+    }
+
+    /// Whether the requested startup preparation target is already satisfied.
+    /// `is_done()` remains strict so `native-later` still finishes remaining pipelines after play.
+    pub(super) fn is_ready(&self, mode: PrepareMode) -> bool {
+        match mode {
+            PrepareMode::Full => self.is_done(),
+            PrepareMode::Balanced => self.is_done() || self.marker_valid(DONE_BALANCED),
+            PrepareMode::Fast => {
+                self.is_done()
+                    || self.marker_valid(DONE_BALANCED)
+                    || self.marker_valid(DONE_FAST)
+            }
+        }
+    }
+
     pub(super) fn check_room(&self) -> Result<()> {
         larp_core::ensure_outside_repo(&self.cache)?;
         std::fs::create_dir_all(&self.cache)
@@ -235,24 +305,51 @@ impl Job {
         super::room_for(&self.cache, ROOM, "Native driver pipelines")
     }
 
-    pub(super) fn before_play(&self, stop: &Stop, rebuild: bool) -> Result<i32> {
+    pub(super) fn before_play(&self, stop: &Stop, rebuild: bool, mode: PrepareMode) -> Result<i32> {
         stop.check()?;
         self.check_room()?;
-        let (first, last) = (!self.has_list(), std::cell::Cell::new(Far::default()));
+        if rebuild {
+            let _ = std::fs::remove_file(self.folder().join(DONE_FAST));
+            let _ = std::fs::remove_file(self.folder().join(DONE_BALANCED));
+        }
+        let (first, last, reached) = (
+            !self.has_list(),
+            std::cell::Cell::new(Far::default()),
+            std::cell::Cell::new(false),
+        );
         let whole = self.compile(0, rebuild, &|far| {
             let previous = last.replace(far);
             if previous != far {
-                let (done, total) = if far.work != 0 {
-                    (far.done, far.work)
-                } else {
-                    (far.made, far.missing)
-                };
+                let (done, total) = far.progress_for(mode);
                 super::progress("pipelines", done.into(), total.into());
             }
-            !stop.requested()
+            if stop.requested() {
+                return false;
+            }
+            if mode != PrepareMode::Full && far.target_reached(mode) {
+                reached.set(true);
+                return false;
+            }
+            true
         })?;
         stop.check()?;
         if whole || first && last.get().all_made() {
+            Ok(0)
+        } else if mode != PrepareMode::Full && (reached.get() || last.get().target_reached(mode)) {
+            if let Some(marker) = mode.partial_marker() {
+                super::put(&self.folder().join(marker), self.fingerprint().as_bytes())?;
+            }
+            let fin = last.get();
+            let (_, total) = fin.progress_for(mode);
+            if total > 0 {
+                super::progress("pipelines", total.into(), total.into());
+            }
+            eprintln!(
+                "native: {} pipeline preparation ready ({}/{} compiled; remaining graphics pipelines will finish in the background)",
+                mode.as_str(),
+                fin.made,
+                fin.missing
+            );
             Ok(0)
         } else {
             bail!("Native pipeline preparation did not finish. Retry to resume.")
@@ -329,11 +426,7 @@ impl Job {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW | priority);
-        let of = format!(
-            "{} {}",
-            name(&self.card, self.folder(), self.steady),
-            self.lists().sum::<u64>()
-        );
+        let of = self.fingerprint();
         let (crashes, came) = with_sheet(other, look);
         if crashes > 0 {
             for line in
@@ -464,8 +557,9 @@ struct Far {
     made: u32,
     work: u32,
     done: u32,
-    /// Work required before play and how many of those pipelines are still missing.
+    /// Work required before play, how much of it is done, and how many compute pipelines remain.
     early: u32,
+    early_done: u32,
     first: u32,
 }
 
@@ -474,25 +568,89 @@ impl Far {
     fn all_made(self) -> bool {
         self.looked > 0 && self.made == self.missing
     }
+
+    /// Work target for `Balanced`: all compute pipelines plus the first 25% of graphics work.
+    fn balanced_target(self) -> u32 {
+        let rest = self.work.saturating_sub(self.early);
+        self.early.saturating_add(rest.div_ceil(4)).min(self.work)
+    }
+
+    /// Whether the requested startup mode's threshold has been reached.
+    /// Requires `missing > 0` (matching Darner's `Far::enough`) so we never stop mid-scan;
+    /// when zero pipelines are missing the compiler sets `whole = 1` and exits on its own.
+    fn target_reached(self, mode: PrepareMode) -> bool {
+        match mode {
+            PrepareMode::Full => false,
+            PrepareMode::Fast => self.missing > 0 && self.first == 0,
+            PrepareMode::Balanced => {
+                self.missing > 0
+                    && self.first == 0
+                    && (self.work == 0 || self.done >= self.balanced_target())
+            }
+        }
+    }
+
+    fn progress_for(self, mode: PrepareMode) -> (u32, u32) {
+        match mode {
+            PrepareMode::Full => {
+                if self.work != 0 {
+                    (self.done, self.work)
+                } else {
+                    (self.made, self.missing)
+                }
+            }
+            PrepareMode::Fast => {
+                if self.early > 0 {
+                    (self.early_done.min(self.early), self.early)
+                } else if self.missing > 0 && self.first == 0 {
+                    (1, 1)
+                } else if self.work != 0 {
+                    (self.done, self.work)
+                } else {
+                    (self.made, self.missing)
+                }
+            }
+            PrepareMode::Balanced => {
+                let target = self.balanced_target();
+                if target > 0 {
+                    (self.done.min(target), target)
+                } else if self.missing > 0 && self.first == 0 {
+                    (1, 1)
+                } else {
+                    (self.made, self.missing)
+                }
+            }
+        }
+    }
 }
 
 /// The page as `native/`'s `render/prepare.rs` has it: both have to be the same.
 #[repr(C)]
 struct Sheet {
-    /// [`Far`], in its order.
+    /// `[looked, missing, made, work, done, early, first]`.
     far: [AtomicU32; 7],
     stop: AtomicU32,
     whole: AtomicU32,
     /// The names of the driver's files, which the game's program asks for itself.
     len: AtomicU32,
-    text: [AtomicU8; 16 << 10],
+    text: [AtomicU8; (16 << 10) - 4],
+    /// Compute work finished so far (`Far::early_done`), kept at the tail of `text` to preserve the cross-process `Sheet` ABI.
+    early_done: AtomicU32,
     /// So many pipelines were found that the driver's compiler crashes on, by all processes that had this page.
     listed: AtomicU32,
     /// What each thread compiles, for the next process when this one crashes: only they read it.
     _hand: [AtomicU64; 1920],
 }
-/// (`native/` has the same number.)
-const _: () = assert!(size_of::<Sheet>() == 31_792);
+/// (`native/` has the same number and offsets.)
+const _: () = assert!(
+    std::mem::offset_of!(Sheet, stop) == 28
+        && std::mem::offset_of!(Sheet, whole) == 32
+        && std::mem::offset_of!(Sheet, len) == 36
+        && std::mem::offset_of!(Sheet, text) == 40
+        && std::mem::offset_of!(Sheet, early_done) == 40 + (16 << 10) - 4
+        && std::mem::offset_of!(Sheet, listed) == 40 + (16 << 10)
+        && size_of::<Sheet>() == 31_792
+);
 
 /// Where the program looks for the page's handle and that of the process that started it.
 const SHARED: &str = "LEEK_SHARED";
@@ -561,6 +719,7 @@ impl Shared {
     fn far(&self) -> Far {
         let [looked, missing, made, work, done, early, first] =
             std::array::from_fn(|i| self.sheet().far[i].load(Ordering::Acquire));
+        let early_done = self.sheet().early_done.load(Ordering::Acquire);
         Far {
             looked,
             missing,
@@ -568,6 +727,7 @@ impl Shared {
             work,
             done,
             early,
+            early_done,
             first,
         }
     }
@@ -596,6 +756,7 @@ struct Runs {
     done: u32,
     /// Of that, what comes before everything else.
     early: u32,
+    early_done: u32,
     shown: Far,
 }
 
@@ -613,6 +774,7 @@ impl Runs {
             work,
             done,
             early,
+            early_done,
             first,
         } = now;
         // (While another one looks for what is missing, it stays as it was.)
@@ -624,6 +786,7 @@ impl Runs {
                 work: self.done + work,
                 done: self.done + done,
                 early: self.early + early,
+                early_done: self.early_done + early_done,
                 first,
             };
         }
@@ -639,7 +802,9 @@ impl Runs {
             self.idle + 1
         };
         (self.listed, self.made, self.done) = (listed, self.made + now.made, self.done + now.done);
-        self.early += now.done.min(now.early);
+        let completed_early = now.early_done.max(now.done.min(now.early)).min(now.early);
+        self.early += completed_early;
+        self.early_done += completed_early;
         self.crashes < Self::MOST && self.idle < Self::IDLE
     }
 }
@@ -708,6 +873,7 @@ fn run(mut other: Command, look: &dyn Fn(Far) -> bool, runs: &mut Runs) -> Resul
                 .far
                 .iter()
                 .for_each(|n| n.store(0, Ordering::Release));
+            shared.sheet().early_done.store(0, Ordering::Release);
             (last, heard) = (None, Instant::now());
             other = start()?;
         }
@@ -774,8 +940,90 @@ mod tests {
         assert_eq!(offset_of!(Sheet, whole), 32);
         assert_eq!(offset_of!(Sheet, len), 36);
         assert_eq!(offset_of!(Sheet, text), 40);
+        assert_eq!(offset_of!(Sheet, early_done), 40 + (16 << 10) - 4);
         assert_eq!(offset_of!(Sheet, listed), 40 + (16 << 10));
         assert_eq!(offset_of!(Sheet, _hand), 48 + (16 << 10));
+    }
+
+    #[test]
+    fn prepare_mode_thresholds_and_progress_never_stop_mid_scan() {
+        assert_eq!(PrepareMode::parse(None), PrepareMode::Full);
+        assert_eq!(PrepareMode::parse(Some("fast")), PrepareMode::Fast);
+        assert_eq!(PrepareMode::parse(Some(" BALANCED ")), PrepareMode::Balanced);
+        assert_eq!(PrepareMode::parse(Some("unknown")), PrepareMode::Full);
+
+        // Scanning phase (`missing == 0`) must never trigger early stop.
+        let scanning = Far {
+            looked: 500,
+            missing: 0,
+            first: 0,
+            ..Far::default()
+        };
+        assert!(!scanning.target_reached(PrepareMode::Fast));
+        assert!(!scanning.target_reached(PrepareMode::Balanced));
+
+        // Compute still running (`first > 0`).
+        let computing = Far {
+            looked: 5000,
+            missing: 1000,
+            made: 20,
+            work: 10_000,
+            done: 1_200,
+            early: 2_000,
+            early_done: 1_000,
+            first: 15,
+        };
+        assert!(!computing.target_reached(PrepareMode::Fast));
+        assert!(!computing.target_reached(PrepareMode::Balanced));
+        assert_eq!(computing.progress_for(PrepareMode::Fast), (1_000, 2_000));
+        assert_eq!(computing.progress_for(PrepareMode::Balanced), (1_200, 4_000));
+        assert_eq!(computing.progress_for(PrepareMode::Full), (1_200, 10_000));
+
+        // Compute finished (`first == 0`), graphics still compiling: Fast ready, Balanced not yet.
+        let compute_done = Far {
+            first: 0,
+            early_done: 2_000,
+            done: 2_200,
+            ..computing
+        };
+        assert!(compute_done.target_reached(PrepareMode::Fast));
+        assert!(!compute_done.target_reached(PrepareMode::Balanced));
+        assert!(!compute_done.target_reached(PrepareMode::Full));
+        assert_eq!(compute_done.progress_for(PrepareMode::Fast), (2_000, 2_000));
+
+        // Compute + 25% of graphics finished: Balanced ready too.
+        let balanced_done = Far {
+            done: 4_000,
+            ..compute_done
+        };
+        assert!(balanced_done.target_reached(PrepareMode::Balanced));
+        assert_eq!(balanced_done.progress_for(PrepareMode::Balanced), (4_000, 4_000));
+    }
+
+    #[test]
+    fn partial_markers_satisfy_fast_and_balanced_without_claiming_full_done() {
+        let at = Scratch::new("partial-markers");
+        let (job, folder) = (job(&at.0), at.0.join("native"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(at.0.join("cache/pipelines/pc")).unwrap();
+        std::fs::write(at.0.join("cache/pipelines/pc/pipelines.list"), b"x").unwrap();
+        assert!(!job.is_ready(PrepareMode::Fast));
+
+        let fp = job.fingerprint();
+        std::fs::write(folder.join(DONE_FAST), &fp).unwrap();
+        assert!(job.is_ready(PrepareMode::Fast));
+        assert!(!job.is_ready(PrepareMode::Balanced));
+        assert!(!job.is_ready(PrepareMode::Full));
+        assert!(!job.is_done(), "native-later must still run after fast startup");
+
+        std::fs::write(folder.join(DONE_BALANCED), &fp).unwrap();
+        assert!(job.is_ready(PrepareMode::Fast));
+        assert!(job.is_ready(PrepareMode::Balanced));
+        assert!(!job.is_done());
+
+        std::fs::write(folder.join(DONE), &fp).unwrap();
+        assert!(job.is_done());
+        assert!(job.is_ready(PrepareMode::Full));
     }
 
     #[test]
@@ -926,6 +1174,9 @@ mod tests {
             .cast::<Sheet>()
         };
         for made in 0..=4 {
+            sheet
+                .early_done
+                .store((made * 10).min(20), Ordering::Release);
             [100, 4, made, 40, made * 10, 20, 2u32.saturating_sub(made)]
                 .iter()
                 .zip(&sheet.far)
@@ -993,6 +1244,7 @@ mod tests {
                 work: 40,
                 done: 40,
                 early: 20,
+                early_done: 20,
                 first: 0
             })
         );
@@ -1022,6 +1274,7 @@ mod tests {
                 work: 120,
                 done: 120,
                 early: 60,
+                early_done: 60,
                 first: 0
             })
         );

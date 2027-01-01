@@ -60,8 +60,9 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
-    // V15 engine selection, adapter probe, mod handoff and preparation.
+    // V15/V16 engine selection, adapter probe, mod handoff, audio and Native preparation.
     "LARP_ADAPTER",
+    "LARP_AUDIO_BUFFER_MS",
     "LARP_CARD_BUDGET_MB",
     "LARP_CONSOLE",
     "LARP_CREDITS_GFX",
@@ -70,14 +71,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DLSS_RR_PRESET",
     "LARP_ENGINE",
     "LARP_MODS",
+    "LARP_NATIVE_PREPARE_MODE",
     "LARP_PC_ADAPTER_LUID",
     "LARP_PC_RENDER_AGAIN",
     "LARP_PC_RENDER_COMPILE",
     "LARP_PC_RENDER_PACK",
+    "LARP_PC_RENDER_PREPARE",
     "LARP_PC_RENDER_GPU_UPLOAD",
     "LARP_PC_RENDER_HAIR",
     "LARP_PC_RENDER_SHARED",
     "LARP_PRELOAD_JOBS",
+    "LARP_RT_TREE_DISTANCE",
     "LARP_STEADY_INDIRECT_LIGHT",
     "LARP_STEADY_LEAVES",
     "LARP_STREAM_BUDGET_MB",

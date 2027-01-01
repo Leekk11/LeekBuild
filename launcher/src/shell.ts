@@ -793,6 +793,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'stop-native':
       await stopNativePreparation()
       break
+    case 'native-prepare-mode': {
+      const mode = triggerBtn?.dataset.mode
+      if ((mode === 'fast' || mode === 'balanced' || mode === 'full') && state.config.launch.prepareMode !== mode) {
+        state.config.launch.prepareMode = mode
+        syncNativePanel()
+        void saveConfig(t('Startup preparation'))
+      }
+      break
+    }
     case 'prepare-play':
       if (!state.ready || isBusyProcess()) return
       await launchProcess('shaders', true)

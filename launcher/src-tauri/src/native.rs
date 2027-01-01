@@ -48,6 +48,8 @@ pub(crate) struct Status {
     pack: bool,
     pipelines: bool,
     prepared: bool,
+    prepared_balanced: bool,
+    prepared_fast: bool,
     preparing: bool,
 }
 
@@ -99,15 +101,22 @@ pub(crate) fn status(root: &Path, cache: &Path) -> Status {
         12 + first
     });
     let nonempty = |path: PathBuf| path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    let ready_base = pack
+        && pipelines
+        && cache.is_absolute()
+        && nonempty(cache.join("pipelines/pc/pipelines.list"));
+    let prepared = ready_base && nonempty(folder.join("prepared.txt"));
+    let prepared_balanced =
+        prepared || (ready_base && nonempty(folder.join("prepared-balanced.txt")));
+    let prepared_fast =
+        prepared_balanced || (ready_base && nonempty(folder.join("prepared-fast.txt")));
     Status {
         missing: missing_files(root),
         pack,
         pipelines,
-        prepared: pack
-            && pipelines
-            && nonempty(folder.join("prepared.txt"))
-            && cache.is_absolute()
-            && nonempty(cache.join("pipelines/pc/pipelines.list")),
+        prepared,
+        prepared_balanced,
+        prepared_fast,
         preparing: preparing(&folder),
     }
 }

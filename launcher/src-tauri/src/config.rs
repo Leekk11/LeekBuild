@@ -142,6 +142,10 @@ pub struct LaunchOptions {
     pub dynamic_blocks: bool,
     /// `LARP_LOG_HITCH_DETAIL=1`: log detailed thin_wait & prep phase breakdown on hitches.
     pub hitch_detail: bool,
+    /// `LARP_RT_TREE_DISTANCE` override for Native (`auto`, `1x`, `4x`).
+    pub native_rt_tree_distance: String,
+    /// `LARP_STEADY_INDIRECT_LIGHT=1`: steadier indirect GI history in Native (refreshes pipelines).
+    pub native_steady_indirect_light: bool,
 }
 
 impl LaunchOptions {
@@ -236,6 +240,8 @@ impl Default for LaunchOptions {
             skip_task_yield: false,
             dynamic_blocks: false,
             hitch_detail: false,
+            native_rt_tree_distance: "auto".into(),
+            native_steady_indirect_light: false,
         }
     }
 }
@@ -268,6 +274,7 @@ pub(crate) const DLSS_INT8_MODES: &[&str] = &[
     "off", "auto-precision", "auto-performance", "m-int8", "m-perf", "l-int8", "l-perf",
 ];
 pub(crate) const PREPARE_MODES: &[&str] = &["full", "balanced", "fast"];
+pub(crate) const NATIVE_RT_TREE_DISTANCES: &[&str] = &["auto", "1x", "4x"];
 pub(crate) const MIN_MEMORY_BUDGET_MB: u64 = 512;
 pub(crate) const MAX_BUDGET_MB: u64 = u64::MAX >> 20;
 pub(crate) const MAX_CACHE_GB: u64 = u64::MAX >> 30;
@@ -478,6 +485,14 @@ impl Config {
             launch.prepare_mode = defaults.prepare_mode;
             dirty = true;
         }
+        if !NATIVE_RT_TREE_DISTANCES.contains(&launch.native_rt_tree_distance.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): native_rt_tree_distance {:?} -> {:?}",
+                launch.native_rt_tree_distance, defaults.native_rt_tree_distance
+            );
+            launch.native_rt_tree_distance = defaults.native_rt_tree_distance;
+            dirty = true;
+        }
         if launch.mip_bias.is_some_and(|value| !value.is_finite()) {
             eprintln!("Repaired invalid launcher config ({scope}): non-finite mip_bias -> None");
             launch.mip_bias = None;
@@ -659,6 +674,10 @@ impl Config {
         ensure!(
             PREPARE_MODES.contains(&options.prepare_mode.as_str()),
             "Choose a supported shader preparation mode"
+        );
+        ensure!(
+            NATIVE_RT_TREE_DISTANCES.contains(&options.native_rt_tree_distance.as_str()),
+            "Choose a supported Native RT tree reflection distance"
         );
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),

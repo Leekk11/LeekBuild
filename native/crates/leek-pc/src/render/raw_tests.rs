@@ -489,6 +489,30 @@ fn a_layer_is_written_where_it_has_samples() {
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 
+#[test]
+fn finite_layer_radiance_survives_the_half_float_limit() {
+    let Some(gpu) = Gpu::get() else { return };
+    make_passes(&gpu.device).unwrap();
+    // The title can supply full-precision samples. RGB9E5 saturates each channel
+    // independently to [0, 65408], including when one is outside the FP16 range.
+    let colours = [[70000.0, 32768.0, 0.0], [65408.0, 32768.0, 0.0], [-65504.0, 1.0, 1.0], [f32::INFINITY, 1.0, 1.0], [f32::NAN, 1.0, 1.0]]
+        .map(|[r, g, b]| [r, g, b, 0.0].map(f32::to_le_bytes).concat());
+    let size = [colours.len() as u32, 1];
+    let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let samples = tex(&gpu, size, format, &colours.each_ref().map(|t| &t[..]));
+    let owners = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
+    let output = all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes());
+    let nothing = buffer(&gpu, &[0; 16]);
+    let reads = [(&samples, format), (&owners, WORDS)];
+    gpu.run(|list| layer(&gpu.device, list, reads, [(&output, WORDS); 2], size, None, va(&nothing)).unwrap());
+    let got = words(&gpu, &output, size);
+    assert_eq!(got[1], 0xf802_01ff);
+    assert_eq!(got[0], got[1], "the finite highlight must not turn black");
+    assert_eq!(got[2], ONE & !511);
+    assert!(got[3..].iter().all(|word| word & 0x07ff_ffff == 0));
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
 /// A camera at nought that looks along the axes.
 fn view() -> View {
     let mut words = [0f32; 512];

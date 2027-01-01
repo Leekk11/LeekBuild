@@ -36,8 +36,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (word == 0xffffffffu) return;
 
     float3 color = samples[id.xy].rgb;
-    // Only infinities and NaN are dropped: a daytime sky is brighter than 48 and has to stay lit.
-    if (!(all(color > -65000.0) && all(color <= 65504.0))) color = 0.0;
+    // Only infinities and NaN are dropped: finite radiance above 65504 clamps to 65408 in pack_title_rgb9e5.
+    if (!all(isfinite(color))) color = 0.0;
     uint packed = pack_title_rgb9e5(color);
     lit[id.xy] = packed;
     if (two != 0u) second_lit[id.xy] = packed;

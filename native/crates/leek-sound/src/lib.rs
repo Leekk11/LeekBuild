@@ -57,14 +57,27 @@ pub struct Host {
     pub begins: Option<fn()>,
 }
 
+/// Default ahead buffer in ms when `LARP_AUDIO_BUFFER_MS` is unset.
+/// Hosts with up to 12 logical CPUs (e.g. 6C/12T) easily starve audio decoding during heavy
+/// world-load and render-recording bursts; 160 ms prevents `voices ran dry` clicks without
+/// adding latency on high-core-count CPUs. Explicit `LARP_AUDIO_BUFFER_MS=0` disables buffering.
+fn default_ahead_for(logical_cpus: usize) -> u32 {
+    if logical_cpus <= 12 { 160 } else { 0 }
+}
+
+fn ahead_from(raw: Option<&str>, logical_cpus: usize) -> u32 {
+    raw.and_then(|ms| ms.trim().parse().ok())
+        .unwrap_or_else(|| default_ahead_for(logical_cpus))
+}
+
 impl Host {
     /// As the environment says: `LARP_PC_SOUND_RECORD=<folder>`, and Leek Build's `LARP_AUDIO_BUFFER_MS=<up to 500>` for a processor that is so busy that
     /// waves come too late.
     pub fn from_env() -> Host {
-        let milliseconds = std::env::var("LARP_AUDIO_BUFFER_MS").ok().and_then(|ms| ms.trim().parse().ok());
+        let cpus = std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get);
         Host {
             record: std::env::var_os("LARP_PC_SOUND_RECORD").filter(|folder| !folder.is_empty()).map(PathBuf::from),
-            ahead: milliseconds.unwrap_or(0),
+            ahead: ahead_from(std::env::var("LARP_AUDIO_BUFFER_MS").ok().as_deref(), cpus),
             begins: None,
         }
     }
@@ -166,6 +179,18 @@ mod tests {
         assert_eq!(Host::default().record, None);
         assert!(Sound::new(None).record.is_none() && Sound::new(Some("folder".into())).record.is_some());
         assert!(line().starts_with("sound: "));
+    }
+
+    #[test]
+    fn adaptive_audio_buffer_protects_six_core_hosts_and_honors_overrides() {
+        assert_eq!(default_ahead_for(6), 160);
+        assert_eq!(default_ahead_for(12), 160);
+        assert_eq!(default_ahead_for(16), 0);
+        assert_eq!(ahead_from(None, 12), 160);
+        assert_eq!(ahead_from(None, 16), 0);
+        assert_eq!(ahead_from(Some("0"), 12), 0);
+        assert_eq!(ahead_from(Some(" 200 "), 16), 200);
+        assert_eq!(ahead_from(Some("invalid"), 12), 160);
     }
 
     /// Runs `one` for half a second and longer: how long each took.

@@ -694,7 +694,8 @@ fn overread_copies_keep_zeroes_and_count_only_new_uploads() {
         }
     }
     assert_eq!((d.rec.tally.beside, d.rec.tally.beside_bytes), (10, 2560));
-    assert!(d.r.line().contains(&format!("({PADDED_CONSTANTS:?}, 10)")));
+    assert!(d.r.whys.lock().unwrap().is_empty(), "a successful zero extension is not a missing or incorrect draw");
+    assert!(d.r.line().contains("10 zero-padded"), "{}", d.r.line());
 }
 
 /// Every way a program gets at something, in a dispatch between draws; then what a change costs. Both kinds of programs: those that find

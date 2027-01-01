@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 mod backup;
 pub(crate) mod commands;
+#[cfg(test)]
 pub(crate) use backup::before_update;
 
 const IMPORT_BUSY: &str = "Stop the current operation before importing saves.";
@@ -31,6 +32,7 @@ enum Reason {
     Manual,
     Import(String),
     Restore,
+    #[cfg(test)]
     Update(String),
 }
 
@@ -40,6 +42,7 @@ impl Reason {
             Self::Manual => "Manual backup".into(),
             Self::Import(source) => format!("Before import from {source}"),
             Self::Restore => "Before restore".into(),
+            #[cfg(test)]
             Self::Update(version) => format!("Before update to v{version}"),
         }
     }

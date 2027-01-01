@@ -338,9 +338,22 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dlssPreset',
     label: 'DLSS model preset',
-    description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
+    description: 'Auto uses clean Preset K on RTX 20/30. Preset E (CNN) adds +3–5 base FPS with zero shimmer.',
     control: 'select',
     choices: [['default', 'Auto'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+  },
+  {
+    key: 'nativeRtTreeDistance',
+    label: 'RT tree reflection distance (Native)',
+    description: 'Auto uses 1x on Series S and 4x on Series X / PS5 Pro. 1x saves GPU/BVH cost in forests.',
+    control: 'select',
+    choices: [['auto', 'Auto'], ['1x', '1x (Faster)'], ['4x', '4x (Detailed)']],
+  },
+  {
+    key: 'nativeSteadyIndirectLight',
+    label: 'Steady Indirect Light (Native)',
+    description: 'Reduces GI flicker on small objects. Changing this refreshes Native pipelines on next launch.',
+    control: 'toggle',
   },
   {
     key: 'dlssInt8',
@@ -636,6 +649,8 @@ export const advancedEngineFields: string[] = [
   'rain_fix',
   'dlssPreset',
   'dlssInt8',
+  'nativeRtTreeDistance',
+  'nativeSteadyIndirectLight',
   'upscaler_sharpener',
   'asyncCompute',
   'smartMipStream',

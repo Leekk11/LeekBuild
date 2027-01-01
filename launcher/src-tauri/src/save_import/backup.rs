@@ -164,6 +164,7 @@ pub(super) fn snapshot(title: &Path, reason: Reason) -> Result<Backup> {
     Ok(backup)
 }
 
+#[cfg(test)]
 pub(crate) fn before_update(base: &Path, version: &str) -> Result<()> {
     use crate::config::Config;
     let config = Config::read_saved(base)?.unwrap_or_else(|| Config::initial(base));

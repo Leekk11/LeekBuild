@@ -84,6 +84,8 @@ export interface LaunchOptions {
   skipTaskYield: boolean
   dynamicBlocks: boolean
   hitchDetail: boolean
+  nativeRtTreeDistance: 'auto' | '1x' | '4x'
+  nativeSteadyIndirectLight: boolean
 }
 
 export interface DoctorRecommendation {

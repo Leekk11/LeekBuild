@@ -3970,8 +3970,32 @@ impl Module {
         (self.int_value(code) == Some(opcode)).then_some(x)
     }
 
+    /// Whether `f` survives `legacyF32ToF16` (RTZ) -> `legacyF16ToF32` with identical bits.
+    fn f32_exact_in_f16(f: f32) -> bool {
+        if !f.is_finite() {
+            return false;
+        }
+        if f == 0.0 {
+            return true;
+        }
+        let abs = f.to_bits() & 0x7fff_ffff;
+        let exp = ((abs >> 23) as i32) - 127;
+        let frac = abs & 0x007f_ffff;
+        if (-14..=15).contains(&exp) {
+            (frac & 0x1fff) == 0
+        } else if (-24..=-15).contains(&exp) {
+            let shift = (-14 - exp) as u32;
+            (frac & ((1u32 << (13 + shift)) - 1)) == 0
+        } else {
+            false
+        }
+    }
+
     fn rounded_half_source(&self, v: V) -> Option<V> {
-        self.unary_arg(v, "dx.op.legacyF32ToF16", 130)
+        let x = self.unary_arg(v, "dx.op.legacyF32ToF16", 130)?;
+        self.f32_value(x)
+            .is_some_and(Self::f32_exact_in_f16)
+            .then_some(x)
     }
 
     /// The widening conversion consumes only the low half of its operand.
@@ -6100,8 +6124,13 @@ impl Module {
                                     if let Some(k1) = self.float_k(inner_k_v)
                                         && k1.is_finite()
                                     {
+                                        // `FMin(FMax(x, 0), 1)` maps NaN -> 0 (matching `saturate(NaN)`).
+                                        // `FMax(FMin(x, 1), 0)` maps NaN -> 1, so only fold when `x` is proven finite.
                                         if (op_code == 36 && k1 == 0.0 && k2 == 1.0)
-                                            || (op_code == 35 && k1 == 1.0 && k2 == 0.0)
+                                            || (op_code == 35
+                                                && k1 == 1.0
+                                                && k2 == 0.0
+                                                && !self.may_be_non_finite(x, 6))
                                         {
                                             let f32t = self.float();
                                             let i32t = self.int(32);
@@ -6330,8 +6359,11 @@ impl Module {
                             && matches!(code, 35 | 36)
                         {
                             for (v, bound) in [(x, y), (y, x)] {
+                                // `saturate(FMax(v, <=0))` maps NaN -> 0 == `saturate(NaN)`.
+                                // `saturate(FMin(v, >=1))` maps NaN -> 1 != `saturate(NaN)`, so require finiteness.
                                 let redundant = self.f32_value(bound).is_some_and(|k| {
-                                    (code == 35 && k <= 0.0) || (code == 36 && k >= 1.0)
+                                    (code == 35 && k <= 0.0)
+                                        || (code == 36 && k >= 1.0 && !self.may_be_non_finite(v, 6))
                                 });
                                 if redundant {
                                     self.insts[i as usize].op = Op::Call(f, vec![opcode, v]);
@@ -16326,14 +16358,26 @@ mod tests {
     }
 
     #[test]
-    fn f16_round_trip_folds_only_the_widening_use_and_only_with_fast_fp() {
-        for fast in [false, true] {
+    fn f16_round_trip_folds_only_lossless_widening_uses_with_fast_fp() {
+        for (fast, constant, fold) in [
+            (false, None, false),
+            (true, None, false),
+            (false, Some(1.0f32), false),
+            (true, Some(1.0), true),
+            (true, Some(-65504.0), true),
+            (true, Some(65536.0), false),
+            (true, Some(1.0 + 1.0 / 4096.0), false),
+            (true, Some(f32::NAN), false),
+        ] {
             let mut s = Shader::new(false);
             s.m.set_fast_fp(fast);
             let b = s.entry;
             let float = s.m.global("f", s.t.f32, 3);
             let bits = s.m.global("i", s.t.i32, 3);
-            let x = s.m.load(b, float);
+            let x = match constant {
+                Some(x) => s.m.f32(x.to_bits()),
+                None => s.m.load(b, float),
+            };
             let old = s.m.load(b, bits);
             let half = s.op(b, "legacyF32ToF16", Attr::ReadNone, s.t.i32, 130, &[x]);
             let lo = s.m.i32(0xffff);
@@ -16357,7 +16401,7 @@ mod tests {
             s.m.terminate(b, Term::Ret);
             s.m.optimise(FOLD | DEAD | INT_RANGE | IDIOMS);
             let kept = calls(&s.m, b, "dx.op.legacyF16ToF32");
-            assert_eq!(kept.len(), if fast { 2 } else { 6 });
+            assert_eq!(kept.len(), if fold { 2 } else { 6 }, "fast={fast}, x={constant:?}");
             let stored: Vec<_> = s.m.blocks[b]
                 .body
                 .iter()
@@ -16368,7 +16412,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 stored.iter().filter(|&&v| v == x).count(),
-                if fast { 4 } else { 0 }
+                if fold { 4 } else { 0 }
             );
             assert_eq!(stored.last(), Some(&packed_hi));
             assert_eq!(calls(&s.m, b, "dx.op.legacyF32ToF16"), [half]);
@@ -17864,6 +17908,45 @@ mod tests {
                     && args[3] == bias
         );
         assert!(is_plain_add || is_flm3_fmad);
+    }
+
+    #[test]
+    fn fast_fp_keeps_upper_first_clamps_that_map_nan_to_one() {
+        for finite in [false, true] {
+            let mut s = Shader::new(false);
+            s.m.set_fast_fp(true);
+            let b = s.entry;
+            let ty = s.t.f32;
+            let ptr = s.m.global("input", ty, 3);
+            let x = s.m.load(b, ptr);
+            let x = if finite {
+                let bits = s.m.cast(b, Cast::Bitcast, x, s.t.i32);
+                s.m.cast(b, Cast::UiToFp, bits, ty)
+            } else {
+                x
+            };
+            let zero = s.m.f32(0);
+            let one = s.m.f32(1.0f32.to_bits());
+            let min = s.op(b, "binary.f32", Attr::ReadNone, ty, 36, &[x, one]);
+            let upper = s.op(b, "binary.f32", Attr::ReadNone, ty, 35, &[min, zero]);
+            let sat = s.op(b, "unary.f32", Attr::ReadNone, ty, 7, &[min]);
+            let max = s.op(b, "binary.f32", Attr::ReadNone, ty, 35, &[zero, x]);
+            let lower = s.op(b, "binary.f32", Attr::ReadNone, ty, 36, &[one, max]);
+            for v in [upper, sat, lower] {
+                s.m.store(b, ptr, v);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+
+            // minNum(NaN, 1) is 1, whereas saturate(NaN) is 0.
+            if finite {
+                assert_eq!(s.m.unary_float_arg(upper, 7), Some(x));
+            } else {
+                assert_eq!(s.m.call_args(upper, "dx.op.binary.f32").unwrap()[1], min);
+            }
+            assert_eq!(s.m.unary_float_arg(sat, 7), Some(if finite { x } else { min }));
+            assert_eq!(s.m.unary_float_arg(lower, 7), Some(x));
+        }
     }
 
     #[test]
@@ -22724,7 +22807,9 @@ mod neat_soundness_tests {
         let a_add_negb = s.m.bin(sb, Bin::Add, fa, neg_b);
         let nega_add_b = s.m.bin(sb, Bin::Add, neg_a, fb);
         let nega_sub_negb = s.m.bin(sb, Bin::Sub, neg_a, neg_b);
-        let fmin2 = s.op(sb, "binary.f32", Attr::ReadNone, f32t, 36, &[fa, two]);
+        let fa_bits = s.m.cast(sb, Cast::Bitcast, fa, i32t);
+        let fa_fin = s.m.cast(sb, Cast::UiToFp, fa_bits, f32t);
+        let fmin2 = s.op(sb, "binary.f32", Attr::ReadNone, f32t, 36, &[fa_fin, two]);
         let sat_min2 = s.op(sb, "unary.f32", Attr::ReadNone, f32t, 7, &[fmin2]);
         let sat_sat = s.op(sb, "unary.f32", Attr::ReadNone, f32t, 7, &[sat_min2]);
         let fabs_sat = s.op(sb, "unary.f32", Attr::ReadNone, f32t, 6, &[sat_min2]);
@@ -22754,7 +22839,7 @@ mod neat_soundness_tests {
         assert!(changed && matches!(s.m.op_of(nega_sub_negb), Some(&Op::Bin(Bin::Sub, p, q)) if p == fb && q == fa));
         changed = false;
         assert_eq!(s.m.simplify(inst(sat_min2), &mut changed), None);
-        assert!(changed && s.m.unary_float_arg(sat_min2, 7) == Some(fa));
+        assert!(changed && s.m.unary_float_arg(sat_min2, 7) == Some(fa_fin));
         assert_eq!(s.m.simplify(inst(sat_sat), &mut false), Some(sat_min2));
         assert_eq!(s.m.simplify(inst(fabs_sat), &mut false), Some(sat_min2));
         assert_eq!(s.m.simplify(inst(fabs_sq), &mut false), Some(sq));

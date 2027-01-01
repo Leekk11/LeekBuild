@@ -65,7 +65,6 @@ const PIECE: u64 = 64 << 10;
 const NOTHING: u64 = 1 << 20;
 /// No slot, no place, no value.
 const NONE: u32 = u32::MAX;
-const PADDED_CONSTANTS: &str = "constants that are read past their end";
 const EXAMPLES: u64 = 6;
 /// The engine's layout of what shaders write.
 const WRITTEN: u32 = 3;
@@ -687,14 +686,11 @@ impl Renderer {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let mut whys: Vec<(String, u64)> = self.whys.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect();
-        if let Some((_, count)) = whys.iter_mut().find(|(why, _)| why == PADDED_CONSTANTS) {
-            *count += n(&self.padded_constants).saturating_sub(EXAMPLES);
-        }
         whys.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         whys.truncate(16);
         format!(
             "recorded: {} draws, {} dispatches ({} of both with arguments of the card's; {} dispatches in parts), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet) and {} by \
-             their quad mask; {} tables of {} words, {} ready ones ({} copied); {} runs of views copied, {} kept, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB); pieces: at most {} a frame, {} too \
+             their quad mask; {} tables of {} words, {} ready ones ({} copied); {} runs of views copied, {} kept, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB, {} zero-padded); pieces: at most {} a frame, {} too \
              many; {whys:?}",
             n(&c.draws),
             n(&c.dispatches),
@@ -719,6 +715,7 @@ impl Renderer {
             n(&c.ready_written) + self.ready_written.total(),
             n(&c.beside),
             n(&c.beside_bytes) >> 10,
+            n(&self.padded_constants),
             n(&self.pieces.most),
             n(&self.pieces.over),
         ) + &format!(
@@ -3687,11 +3684,8 @@ impl Recorder {
             to.add(size as usize).write_bytes(0, (all - size) as usize);
             self.tally.beside += 1;
             self.tally.beside_bytes += u64::from(all);
-            // Keep the warning and first six examples. Subsequent successful
-            // extensions need only a counter, folded into the report in line().
-            if !self.recorder_opt || self.r.padded_constants.fetch_add(1, Relaxed) < EXAMPLES {
-                self.r.why_of(PADDED_CONSTANTS, || format!("{size} bytes at {address:#x}, read up to {end}"));
-            }
+            // Successful zero-padding satisfies an overreading CBV without dropping or corrupting the draw.
+            self.r.padded_constants.fetch_add(1, Relaxed);
             let va = self.r.views.tables.va + at;
             self.longer.insert((address, size, all), va);
             va

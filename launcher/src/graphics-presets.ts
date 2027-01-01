@@ -163,6 +163,7 @@ export function smartFrameGeneration(enabled = true): GraphicsPreset {
 
 export function graphicsPresets() {
   const nvidia = isNvidiaGpu()
+  const native = state.config.launch.engine === 'native'
   const fg = smartFrameGeneration()
   const pins = presetOverrides()
   return profiles.map(profile => {
@@ -171,7 +172,7 @@ export function graphicsPresets() {
         ...lowVramDetail,
         frame_generator: 'fsr',
         frame_generation: 'off',
-        upscaler: 'fsr',
+        upscaler: native && nvidia ? 'dlss' : 'fsr',
         upscaler_mode: profile.mode,
         texture_detail: '1 level down',
         draw_scale: profile.draw,
@@ -180,7 +181,23 @@ export function graphicsPresets() {
         traffic_density: profile.density,
       }
       for (const key of pins) delete settings[key]
-      return { ...profile, launch: { console: 'series-s', useMfgUnlocker: false }, settings }
+      const launch: Partial<LaunchOptions> = native
+        ? {
+            console: 'series-s',
+            useMfgUnlocker: false,
+            dlssPreset: nvidia ? 'E' : 'default',
+            dlssInt8: 'off',
+            nativeRtTreeDistance: '1x',
+          }
+        : { console: 'series-s', useMfgUnlocker: false }
+      return {
+        ...profile,
+        hint: native
+          ? 'Series S + fast DLSS/FSR Balanced, Preset E (CNN), 1x RT trees and trimmed shadows/fog for 6–8 GB GPUs.'
+          : profile.hint,
+        launch,
+        settings,
+      }
     }
     const settings: Values = {
       ...fg.settings,
