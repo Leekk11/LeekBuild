@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Leek Build 1.3.1 — Багфикс Native: чистый глянец и отражения, быстрый старт за 2–3 мин, 0 вылетов с модами</title>
-  <meta name="description" content="Обновление Leek Build 1.3.1 — исправлены зеркальные и глянцевые артефакты шейдеров (FP16/NaN/med3/raw_layers) в Native PC Renderer, добавлен быстрый запуск Native за 2–3 минуты, двойная защита от вылетов мод-меню GTA6Bridge и адаптивный звук 160 мс на 6C/12T без хрипов." />
+  <title>Leek Build 1.3.2 — Хотфикс автообновления лаунчера и mesh-шейдеров Native на NVIDIA</title>
+  <meta name="description" content="Обновление Leek Build 1.3.2 — починена кнопка OTA-автообновления в лаунчере (larpExe + обновление папки native/ без сброса render.pack) и отключены по умолчанию LARP_MESH_PACK / LARP_MESH_TRIM на NVIDIA против треугольных артефактов на тяжёлых mesh-шейдерах авиации." />
   <meta name="theme-color" content="#0b0c0e" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Crect x='12' y='12' width='232' height='232' rx='54' fill='%23171a20' stroke='%23373f4d' stroke-width='8'/%3E%3Cpath fill='%236a914c' d='M108 136c0-36 8-68 27-93 7 25 9 53 3 81z'/%3E%3Cpath fill='%236a914c' d='M122 146c30-2 62-12 89-34-25-6-53-4-79 10z'/%3E%3Cpath fill='%238fbf6a' d='M106 134c22-34 56-64 96-86-18 38-44 74-76 102z'/%3E%3Cpath fill='%23f3f4f0' d='M60 176c-8 10-2 26 12 22 14-4 36-24 60-50-6-10-14-18-24-22-20 22-38 38-48 50z'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -698,22 +698,22 @@
 
   <main id="top">
     <div class="ny-banner">
-      🎄 <b>С Новым 2027 годом!</b> Обновление <strong>Leek Build 1.3.1</strong> — фикс глянцевых шейдеров Native, быстрый старт за 2–3 мин и 0 вылетов с модами! 🥬❄️
+      🎄 <b>С Новым 2027 годом!</b> Обновление <strong>Leek Build 1.3.2</strong> — фикс OTA-автообновления лаунчера и mesh-шейдеров Native на NVIDIA! 🥬❄️
     </div>
     <!-- ================= Hero ================= -->
     <section class="hero" id="download">
       <div class="wrap hero-grid">
         <div>
           <div class="eyebrow fade-up" style="--d:.05s">
-            <span class="ny-pill">🎄 Багфикс · 2027</span>
-            <span class="tag">v1.3.1</span>
+            <span class="ny-pill">🎄 Хотфикс · 2027</span>
+            <span class="tag">v1.3.2</span>
             <span class="pulse-dot"></span>
-            Native Shader Fix · Быстрый старт · 0 вылетов
+            OTA Fix · Native Mesh Fix · 0 вылетов
           </div>
 
           <h1>
             <span class="line"><span>Leek Build</span></span>
-            <span class="line"><span class="grad-text" data-bind="version">1.3.1</span></span>
+            <span class="line"><span class="grad-text" data-bind="version">1.3.2</span></span>
           </h1>
 
           <p class="hero-lead fade-up" style="--d:.35s">
@@ -853,7 +853,7 @@
       <div class="wrap">
         <div class="card feature reveal">
           <div class="feature-text">
-            <div class="kicker">Native D3D12 + Classic · v1.3.1</div>
+            <div class="kicker">Native D3D12 + Classic · v1.3.2</div>
             <h3>Два движка в одном лаунчере: Native D3D12 + Classic</h3>
             <p>Выбирай прямо в лаунчере <strong>Native</strong> (84 прямых D3D12-хука в рендер RAGE 9 — в 2.5× меньше нагрузки на CPU и +35% FPS!) или проверенный <strong>Classic</strong> с сохранённым кэшем шейдеров и кнопкой <strong>NoMesh · RX 5000</strong>.</p>
             <p>В <strong>1.3.1</strong> добавлен <strong>быстрый старт Native за 2–3 минуты</strong> (компиляция compute-ядра до запуска + фоновая докомпиляция), исправлены артефакты хрома и глянца на мотоциклах и вертолётах, двойной guard защищает от вылетов <code>mods\GTA6Bridge.dll</code>, а звук <code>160 мс</code> работает без единого хрипа.</p>
@@ -891,13 +891,13 @@
       <div class="wrap">
         <div class="sec-head reveal">
           <div class="kicker">Changelog</div>
-          <h2>Что нового в <span class="grad-text" style="animation:gradmove 7s ease-in-out infinite alternate !important" data-bind="version">1.3.1</span></h2>
-          <p>Крупный багфикс <strong>Leek Build 1.3.1</strong> поверх новогодней 1.3.0: убраны белые/зеркальные артефакты на мотоциклах, вертолётах и глянцевых материалах в Native (5 исправлений транслятора шейдеров и <code>raw_layers.dxil</code>), добавлен <strong>быстрый старт Native за 2–3 минуты</strong>, двойная защита от вылетов мод-меню <code>GTA6Bridge.dll</code> (90+ минут живого теста с <strong>0 вылетов</strong>) и чистый звук на 6-ядерных CPU. Базовый кэш Classic <code>683148c121b73f9a</code> полностью сохранён.</p>
+          <h2>Что нового в <span class="grad-text" style="animation:gradmove 7s ease-in-out infinite alternate !important" data-bind="version">1.3.2</span></h2>
+          <p>Хотфикс <strong>Leek Build 1.3.2</strong>: починена ошибка кнопки автообновления в лаунчере (<code>missing required key larpExe</code> + автоматическое обновление папки <code>native/</code> без потери <code>render.pack</code>) и отключены по умолчанию <code>LARP_MESH_PACK</code> / <code>LARP_MESH_TRIM</code> на NVIDIA для устранения по-треугольных артефактов на тяжёлых mesh-конвейерах. Все улучшения 1.3.1 и базовый кэш Classic <code>683148c121b73f9a</code> полностью сохранены.</p>
         </div>
 
         <div class="filters reveal" id="filters">
           <button class="chip active" data-f="all">Все<span class="cnt"></span></button>
-          <button class="chip" data-f="new">Новое в 1.3.1<span class="cnt"></span></button>
+          <button class="chip" data-f="new">Новое в 1.3.2<span class="cnt"></span></button>
           <button class="chip" data-f="perf">Производительность<span class="cnt"></span></button>
           <button class="chip" data-f="mem">Память<span class="cnt"></span></button>
           <button class="chip" data-f="fix">Стабильность<span class="cnt"></span></button>
@@ -905,19 +905,31 @@
         </div>
 
         <div class="changes" id="changeList">
+          <article class="card change featured reveal" data-cat="new fix ui">
+            <div class="change-top"><span class="badge new">🔄 OTA FIX · 1.3.2</span><span class="change-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"/><path d="m9 12 2 2 4-4"/></svg></span></div>
+            <h3>Починено автообновление в лаунчере + обновление папки Native без сброса кэша</h3>
+            <p>Исправлена ошибка <code>invalid args larpExe for command install_update</code>: фронт теперь передаёт <code>larpExe</code>, а команда в Rust поддерживает безопасный фоллбэк. Дополнительно обновлён сам установщик OTA (<code>updater.rs</code>) — теперь при автообновлении обновляются также <code>native\leek_native.dll</code>, <code>native\leek-native.exe</code>, <code>D3D12\</code> и <code>shader-replace-nomesh\</code>, не трогая уже собранные игроком <code>render.pack</code> и <code>render.pipelines</code>.</p>
+          </article>
+
           <article class="card change featured reveal" data-cat="new fix">
+            <div class="change-top"><span class="badge new">✈️ MESH FIX · 1.3.2</span><span class="change-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/></svg></span></div>
+            <h3>Безопасные mesh-шейдеры Native на NVIDIA (LARP_MESH_PACK / LARP_MESH_TRIM = opt-in)</h3>
+            <p>В <code>leek_native.dll</code> отключены по умолчанию переупаковка выходов mesh-шейдеров в <code>nointerpolation uint</code> (<code>LARP_MESH_PACK</code>, form 3) и перезапись сигнатур <code>LARP_MESH_TRIM</code> на картах NVIDIA (при желании возвращаются через <code>=1</code> / <code>=all</code>). Пересборка <code>render.pack</code> не требуется — тяжёлые mesh-конвейеры используют чистую базовую форму 0.</p>
+          </article>
+
+          <article class="card change reveal" data-cat="fix">
             <div class="change-top"><span class="badge new">✨ SHADER FIX · 1.3.1</span><span class="change-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/></svg></span></div>
             <h3>Чистый хром, глянец и отражения в Native (фикс мотоциклов и вертолётов)</h3>
             <p>Найдены и исправлены 5 багов в трансляторе шейдеров Native (<code>nvidia-32+half</code>): оптимизатор больше не удаляет зажим FP16 для неизвестных/переполненных значений, не превращает <code>NaN</code>-шероховатость в зеркальный ноль при свёртке <code>saturate</code>, сохраняет режим округления RNE в <code>v_cvt_f16_f32</code>, а <code>fast_med3</code> точно повторяет RDNA2 на <code>NaN</code>. В <code>raw_layers.hlsl</code>/<code>.dxil</code> яркие блики <code>&gt; 65504</code> больше не проваливаются в чёрный, а корректно зажимаются в <code>RGB9E5</code>.</p>
           </article>
 
-          <article class="card change featured reveal" data-cat="new perf ui">
+          <article class="card change reveal" data-cat="perf ui">
             <div class="change-top"><span class="badge new">⚡ FAST START · 1.3.1</span><span class="change-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9z"/></svg></span></div>
             <h3>Быстрый старт Native за 2–3 минуты + настройки Native в лаунчере</h3>
             <p>В карточке Native появился выбор режима подготовки: <strong>«Быстрый · 2–3 мин»</strong> (компилирует только compute-ядро до старта и убирает лишнее всплывающее окно, а графические конвейеры кэшируются в фоне), <strong>«Сбалансированный»</strong> и <strong>«Полный»</strong>. Также добавлены настройки <strong>Дальность RT-деревьев</strong>, <strong>Стабильный непрямой свет</strong>, подсказка <code>Preset E (CNN)</code> для RTX 20/30 и Native-адаптация пресета <strong>6–8 ГБ VRAM</strong>.</p>
           </article>
 
-          <article class="card change featured reveal" data-cat="new fix">
+          <article class="card change reveal" data-cat="fix">
             <div class="change-top"><span class="badge new">🛡️ CRASH + AUDIO · 1.3.1</span><span class="change-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"/><path d="m9 12 2 2 4-4"/></svg></span></div>
             <h3>Двойная защита от вылетов мод-меню и адаптивный звук 160 мс на 6C/12T</h3>
             <p>Добавлены два 48-байтных защитных стаба в <code>leek_native.dll</code> (<code>+0x08dc494</code> и вход <code>+0x186a7b0</code>, отключаются <code>LARP_POOL_ENTRY_GUARD=0</code>), перехватывающие битые указатели от <code>GTA6Bridge.dll</code> до падения <code>0xc0000005</code> на <code>+0xd5dd63</code>. Убран ложный спам <code>something is not drawn</code> о zero-padded CBV-буферах, а буфер звука <code>leek-sound</code> автоматически увеличен до <strong>160 мс</strong> на 6C/12T — <strong>0 вылетов и 0 сухих аудиобуферов</strong> за 90 минут живых тестов.</p>
@@ -1203,23 +1215,23 @@
           </summary>
           <div class="hash-table">
             <div class="hash-line">
-              <span class="fname">LeekBuild-1.3.1-Setup.exe<small>79.79 МБ</small></span>
-              <span class="fsum" id="sum-setup">93DC3BA272EB757FD92E9C3DE8EFCBE922B5A005079F3652D5910E1659A37A09</span>
+              <span class="fname">LeekBuild-1.3.2-Setup.exe<small>79.78 МБ</small></span>
+              <span class="fsum" id="sum-setup">A5850757FAF64D2ED9801B6A1D04045EB87E81BB90DB7903181C747D6F013475</span>
               <button type="button" class="copy-mini" data-copy="sum-setup">Копировать</button>
             </div>
             <div class="hash-line">
-              <span class="fname">leek-build-1.3.1-win64.zip<small>79.42 МБ</small></span>
-              <span class="fsum" id="sum-win64">443CE1D0E0B3D2D87EA0C01714C0691294118EA696B2CBEF7630ACA59163BD78</span>
+              <span class="fname">leek-build-1.3.2-win64.zip<small>79.41 МБ</small></span>
+              <span class="fsum" id="sum-win64">611A20644B8FBE253ACFC40BAAB195CCAD2FFEAA2603D00785599649A879ABE3</span>
               <button type="button" class="copy-mini" data-copy="sum-win64">Копировать</button>
             </div>
             <div class="hash-line">
-              <span class="fname">leek-build-1.3.1-src.zip<small data-bind="sourceSizeShort">44.9 МБ</small></span>
-              <span class="fsum" id="sum-src">913A5134F1C713035EC0277A810DD2F6FA815F6A12DE227F9F349784D7077C01</span>
+              <span class="fname">leek-build-1.3.2-src.zip<small data-bind="sourceSizeShort">44.9 МБ</small></span>
+              <span class="fsum" id="sum-src">FE43E308A02FB10C111A81DDF63B886751A045303882F1450124BE833EE3ABBD</span>
               <button type="button" class="copy-mini" data-copy="sum-src">Копировать</button>
             </div>
             <div class="hash-line">
               <span class="fname">leek_build.exe<small>65.47 МБ (Classic + Native starter)</small></span>
-              <span class="fsum" id="sum-core">4D32B34B02496259E83A090FCEC156DB62D803755D605B78612BDC74C35F940B</span>
+              <span class="fsum" id="sum-core">AEAD4517BCA2B6DECABF075569AE1292F556C4DD4FE3A0DADD6342B50366A499</span>
               <button type="button" class="copy-mini" data-copy="sum-core">Копировать</button>
             </div>
             <div class="hash-line">
@@ -1228,13 +1240,13 @@
               <button type="button" class="copy-mini" data-copy="sum-nomesh">Копировать</button>
             </div>
             <div class="hash-line">
-              <span class="fname">leek_build-launcher.exe<small>20.12 МБ (Graphite &amp; Leek UI)</small></span>
-              <span class="fsum" id="sum-launcher">D76C31902EE55DE0A32071AC1C51E01E8632F11782D567402750111AEEBBEE4B</span>
+              <span class="fname">leek_build-launcher.exe<small>20.06 МБ (Graphite &amp; Leek UI)</small></span>
+              <span class="fsum" id="sum-launcher">735EFB3EF4A96181AD16BC2F714624EDB1D4ADAD0F1DD3AE5B99EAA392F9CDDA</span>
               <button type="button" class="copy-mini" data-copy="sum-launcher">Копировать</button>
             </div>
             <div class="hash-line">
-              <span class="fname">native\leek_native.dll<small>32.68 МБ (Native PC Renderer)</small></span>
-              <span class="fsum" id="sum-native">C6634B67A43541EB71272B429AE46CA826BC7490115D96ED1D353876E537AFB7</span>
+              <span class="fname">native\leek_native.dll<small>32.74 МБ (Native PC Renderer)</small></span>
+              <span class="fsum" id="sum-native">0C582EDED2FDE0E183E5A59020885427B73FC68A9B10BE4E104C1DDE83290531</span>
               <button type="button" class="copy-mini" data-copy="sum-native">Копировать</button>
             </div>
             <div class="hash-line">
@@ -1247,7 +1259,7 @@
 
         <div class="build-facts reveal">
           <span class="fact">сборка <b>x86-64-v3 (AVX2)</b> + Native D3D12 + Classic V14 + NoMesh</span>
-          <span class="fact">build <b>57253a0a0</b></span>
+          <span class="fact">build <b>90f731bde</b></span>
           <span class="fact">shader-key <b>683148c121b73f9a</b></span>
         </div>
       </div>
@@ -1292,14 +1304,14 @@
     // Настройки сайта — меняй ссылки и домен здесь:
     const SITE_CONFIG = {
       domain: 'leekbuild.site',
-      version: '1.3.1',
-      setupSize: '79.79 МБ (Setup.exe)',
-      archiveSize: '79.42 МБ (win64.zip)',
-      sourceSize: '44.94 МБ (src.zip)',
+      version: '1.3.2',
+      setupSize: '79.78 МБ (Setup.exe)',
+      archiveSize: '79.41 МБ (win64.zip)',
+      sourceSize: '44.95 МБ (src.zip)',
       sourceSizeShort: '44.9 МБ',
-      setupUrl: '/releases/LeekBuild-1.3.1-Setup.exe',
-      downloadUrl: '/releases/leek-build-1.3.1-win64.zip',
-      sourceUrl: '/releases/leek-build-1.3.1-src.zip',
+      setupUrl: '/releases/LeekBuild-1.3.2-Setup.exe',
+      downloadUrl: '/releases/leek-build-1.3.2-win64.zip',
+      sourceUrl: '/releases/leek-build-1.3.2-src.zip',
       githubUrl: 'https://github.com/Leekk11/LeekBuild',
       telegramUrl: 'https://t.me/leek_channel',
       telegramHandle: '@leek_channel',

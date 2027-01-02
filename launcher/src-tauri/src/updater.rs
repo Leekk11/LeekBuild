@@ -443,34 +443,49 @@ pub fn install_and_restart(
         total,
     );
 
-    // 1. Update shader-replace if bundled
-    let new_shaders = root.join("shader-replace");
-    if new_shaders.is_dir() {
-        let dst_shaders = install_dir.join("shader-replace");
-        let old_shaders = staging.path().join("shader-replace.old");
-        if dst_shaders.is_dir() {
-            fs::rename(&dst_shaders, &old_shaders).context("Backing up shader-replace")?;
-        }
-        if let Err(err) = copy_dir_recursive(&new_shaders, &dst_shaders) {
-            if old_shaders.is_dir() {
-                let _ = fs::remove_dir_all(&dst_shaders);
-                let _ = fs::rename(&old_shaders, &dst_shaders);
+    // 1. Update shader-replace & shader-replace-nomesh if bundled
+    for folder in ["shader-replace", "shader-replace-nomesh"] {
+        let new_shaders = root.join(folder);
+        if new_shaders.is_dir() {
+            let dst_shaders = install_dir.join(folder);
+            let old_shaders = staging.path().join(format!("{folder}.old"));
+            if dst_shaders.is_dir() {
+                fs::rename(&dst_shaders, &old_shaders)
+                    .with_context(|| format!("Backing up {folder}"))?;
             }
-            return Err(err.context("Installing shader-replace"));
+            if let Err(err) = copy_dir_recursive(&new_shaders, &dst_shaders) {
+                if old_shaders.is_dir() {
+                    let _ = fs::remove_dir_all(&dst_shaders);
+                    let _ = fs::rename(&old_shaders, &dst_shaders);
+                }
+                return Err(err.context(format!("Installing {folder}")));
+            }
         }
     }
 
-    // 2. Update core executable & SDL3.dll
+    // 2. Update Native PC renderer & D3D12 runtime folders (merging into existing
+    //    `native/` so player-built `render.pack` / `render.pipelines` stay intact)
+    for folder in ["native", "D3D12"] {
+        let src_dir = root.join(folder);
+        if src_dir.is_dir() {
+            copy_dir_recursive(&src_dir, &install_dir.join(folder))
+                .with_context(|| format!("Updating {folder}"))?;
+        }
+    }
+
+    // 3. Update core executables, SDL3.dll & docs
     if new_core.is_file() {
         fs::copy(&new_core, install_dir.join("leek_build.exe"))
             .context("Updating leek_build.exe")?;
     }
-    let new_sdl = root.join("SDL3.dll");
-    if new_sdl.is_file() {
-        let _ = fs::copy(&new_sdl, install_dir.join("SDL3.dll"));
+    for extra in ["leek_build_nomesh.exe", "SDL3.dll", "ATTRIBUTION.md", "LICENSE"] {
+        let src_file = root.join(extra);
+        if src_file.is_file() {
+            let _ = fs::copy(&src_file, install_dir.join(extra));
+        }
     }
 
-    // 3. Self-replace running launcher and restart
+    // 4. Self-replace running launcher and restart
     if new_launcher.is_file() {
         let old_launcher = current_exe.with_extension("exe.old");
         if old_launcher.is_file() {

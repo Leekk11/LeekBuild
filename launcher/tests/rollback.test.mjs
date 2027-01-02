@@ -15,4 +15,6 @@ test('Leek Build OTA updates are pinned strictly to leekbuild.site with zero leg
   assert.match(updaterRs, /https:\/\/leekbuild\.site\//)
   assert.match(updates, /check_update/)
   assert.match(updates, /install_update/)
+  assert.match(updates, /larpExe:\s*state\.config\.paths\.larpExe/)
+  assert.match(updaterRs, /"native"/)
 })

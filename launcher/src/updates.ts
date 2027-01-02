@@ -139,7 +139,10 @@ async function installUpdate(): Promise<void> {
   state.updateProgress = { stage: 'checking', message: 'Подготовка обновления…', bytes: 0, total: null }
   drawUpdateUi()
   try {
-    await invoke<UpdateInfo>('install_update', { version: state.updateInfo.latestVersion })
+    await invoke<UpdateInfo>('install_update', {
+      larpExe: state.config.paths.larpExe,
+      version: state.updateInfo.latestVersion,
+    })
   } catch (error) {
     setUpdateEditingLocked(false)
     state.updateProgress = undefined

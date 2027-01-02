@@ -18,8 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::fast::Map;
 
-/// Pairs that hold fewer groups at a time than this take part. `LARP_MESH_TRIM`: those below [`ENOUGH`] unset or with `1`, none with `0`, every
-/// pair that gets more of them with `all`. NVIDIA only: [`groups`] was measured there.
+/// Pairs that hold fewer groups at a time than this take part. `LARP_MESH_TRIM` and
+/// `LARP_MESH_PACK` are opt-in (`1`/`on` for pairs below [`ENOUGH`], `all` for every pair,
+/// unset/`0` off): disabling packed/trimmed mesh rewrites by default avoids per-triangle
+/// attribute corruption on heavy aircraft mesh shaders on NVIDIA.
 fn below() -> u32 {
     static BELOW: OnceLock<u32> = OnceLock::new();
     *BELOW.get_or_init(|| wanted("LARP_MESH_TRIM"))
@@ -31,10 +33,10 @@ fn wanted(switch: &str) -> u32 {
 }
 
 fn asked(value: &str) -> u32 {
-    match value.trim() {
-        "0" | "off" | "false" => 0,
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => ENOUGH,
         "all" => u32::MAX,
-        _ => ENOUGH,
+        _ => 0,
     }
 }
 
@@ -1874,7 +1876,7 @@ mod tests {
 
     #[test]
     fn the_switch_says_which_pairs_take_part() {
-        assert_eq!(["", "0", "1", " on ", "all"].map(asked), [ENOUGH, 0, ENOUGH, ENOUGH, u32::MAX]);
+        assert_eq!(["", "0", "1", " on ", "all"].map(asked), [0, 0, ENOUGH, ENOUGH, u32::MAX]);
     }
 
     #[test]

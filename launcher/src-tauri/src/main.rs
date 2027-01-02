@@ -776,14 +776,17 @@ async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
 async fn install_update(
     app: AppHandle,
     state: State<'_, Launcher>,
-    larp_exe: PathBuf,
+    larp_exe: Option<PathBuf>,
     version: Option<String>,
 ) -> Reply<updater::UpdateInfo> {
     platform::authorize_update()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(freeze_for_update(&state, || {
-            updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
+            let core_exe = larp_exe
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| state.base.join("leek_build.exe"));
+            updater::install_and_restart(&app, &state.base, &core_exe, version.as_deref())
         }))
     })
     .await

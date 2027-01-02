@@ -3564,7 +3564,9 @@ pub(crate) mod tests {
         let first = &*pair.first;
         let pixel = pair.pixel.as_deref().unwrap();
         let reference = meshtrim::trim(first, pixel);
-        if std::env::var_os("LARP_MESH_TRIM").is_none() && super::super::card::get().is_none_or(|card| card.vendor == 0x10de) {
+        if std::env::var("LARP_MESH_TRIM").ok().as_deref().is_some_and(|v| matches!(v.trim(), "1" | "on" | "all"))
+            && super::super::card::get().is_none_or(|card| card.vendor == 0x10de)
+        {
             assert!(pair.trims && reference.is_some(), "fixture must exercise a real mesh rewrite");
         }
         let expected = reference.as_deref().map_or((first, Some(pixel)), |[m, p]| (m, Some(p)));
