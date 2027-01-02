@@ -172,6 +172,11 @@ fn native_uses_the_starter_for_play_and_prepare_and_its_own_shader_cache() {
         let child = planned(&LaunchContext, &cfg, root, kind, false).unwrap();
         assert_eq!(child.get_program(), cfg.paths.larp_exe.as_os_str());
         assert_eq!(child_env(&child, "LARP_ENGINE"), Some("native".as_ref()));
+        assert_eq!(child_env(&child, "LARP_NATIVE_NOMESH"), None);
+        let mut forced = cfg.clone();
+        forced.launch.native_nomesh = true;
+        let command = planned(&LaunchContext, &forced, root, kind, false).unwrap();
+        assert_eq!(child_env(&command, "LARP_NATIVE_NOMESH"), Some("1".as_ref()));
         assert_eq!(child_env(&child, "LARP_PERF_OVERLAY"), Some("mini".as_ref()));
         assert_eq!(child_env(&child, "LARP_SHADER_REPLACE"), None);
         assert_eq!(child_env(&child, "LARP_CACHE_DIR"), Some(cfg.paths.cache_dir.as_os_str()));
@@ -944,6 +949,7 @@ fn every_key_prepare_command_sets_is_managed() {
     for key in [
         "LARP_LOG",
         "LARP_GAME_DIR",
+        "LARP_NATIVE_NOMESH",
         "LARP_RT",
         "LARP_NO_TEARING",
         "LARP_XESS_FG",

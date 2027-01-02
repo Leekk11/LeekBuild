@@ -179,7 +179,7 @@ fn rest_near(one_queue: bool, amds: bool, asked: Option<&str>) -> bool {
 /// # Safety
 /// `base` is where the build all of this is for is mapped, for good, and none of its code has run. Behind [`super::card`].
 pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
-    let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
+    let card::Card { device, graphics, no_mesh, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let device = device.clone();
     let folder = folder(places);
     let began = Instant::now();
@@ -194,6 +194,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         .with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into))
         .with_enhanced_gore(&places.programs)
         .with_profiles(&places.programs));
+    prepare::check_mesh_mode(&pack, *no_mesh)?;
     let mapped = Instant::now();
     super::theirs::says(&pack);
     super::hdr::use_pack(&pack);

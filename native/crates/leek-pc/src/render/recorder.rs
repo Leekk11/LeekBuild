@@ -367,7 +367,10 @@ pub(crate) struct Renderer {
     uploads: Uploads,
     queries: Queries,
     /// Indirect arguments: draws, indexed draws, dispatches, mesh draws.
-    signatures: [ID3D12CommandSignature; 4],
+    signatures: [ID3D12CommandSignature; 3],
+    mesh_signature: Option<ID3D12CommandSignature>,
+    arena: std::sync::OnceLock<Result<super::mesh_draw::Arena, String>>,
+    diagnostics: super::shelf::Shelf,
     parts: Parts,
     pub(super) shelf: super::shelf::Shelf,
     pub(super) nothing: Mapped,
@@ -514,8 +517,14 @@ impl Renderer {
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?,
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)?,
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?,
-                signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12)?,
             ],
+            mesh_signature: if super::card::get().is_some_and(|c| c.no_mesh) {
+                None
+            } else {
+                Some(signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12)?)
+            },
+            arena: Default::default(),
+            diagnostics: Default::default(),
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
             kept: Kept::new(space.clone()),
@@ -2178,17 +2187,30 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
             };
-            if !self.arguments(list, Pipe::Graphics, made, quad) {
+            let emulation = made.nomesh();
+            if let Some(pair) = emulation {
+                if let Err(reason) = self.emulate_mesh(made, pair, quad, work) {
+                    r.counts.left_out.fetch_add(1, Relaxed);
+                    tracing::warn!(?work, reason, "Native NoMesh skipped draw");
+                    self.release_for_write(list);
+                    self.reset_list_state();
+                    return;
+                }
+            } else if matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) && r.mesh_signature.is_none() {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                tracing::warn!(?work, "Native NoMesh missing producer");
+                return;
+            } else if !self.arguments(list, Pipe::Graphics, made, quad) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if matches!(work, Work::Indirect { .. }) && window_fence(self.hashes()[2], window_fence_enabled) {
+            if emulation.is_none() && matches!(work, Work::Indirect { .. }) && window_fence(self.hashes()[2], window_fence_enabled) {
                 self.wait(Wait::WINDOWS);
             }
             let Some(cmd) = commands(&self.open, list) else { return };
             self.tracker.emit_said(cmd);
-            let counted = if listing::on() {
+            let counted = if emulation.is_none() && listing::on() {
                 if matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) && let Some(cmd) = self.list() {
                     self.keep_draw(&cmd, made, work);
                 }
@@ -2197,12 +2219,13 @@ impl Recorder {
                 None
             };
             let mut drawn = true;
-            let proof = if prove::on() && quad == 0xf {
+            let proof = if emulation.is_none() && prove::on() && quad == 0xf {
                 self.list().map(|cmd| self.prove(&cmd, Pipe::Graphics, made, prove::Call::Draw(work)))
             } else { None };
             let Some(cmd) = commands(&self.open, list) else { return };
             let began = slow::begins();
             match work {
+                _ if emulation.is_some() => {}
                 Work::Vertices { count, instances, first } => cmd.DrawInstanced(count, instances, first, 0),
                 Work::Indices { count, instances, first, base } => cmd.DrawIndexedInstanced(count, instances, first, base, 0),
                 Work::Groups { count } => cmd.DispatchMesh(count.min(PART), 1, 1),
@@ -2238,6 +2261,92 @@ impl Recorder {
                 self.follow_raw(Pipe::Graphics, None);
             }
         }
+    }
+
+    /// One queue-owned arena serves all command lists. Draws only run on the
+    /// direct queue, which orders reuse regardless of CPU recording order.
+    /// Both root namespaces and the graphics fixed state survive PSO switches.
+    unsafe fn emulate_mesh(&mut self, made: &Made, pair: &super::pipelines::NoMesh, quad: u32, work: Work) -> Result<(), &'static str> {
+        if self.compute_queue {
+            return Err("mesh work requires the direct queue");
+        }
+        let r = self.shared();
+        let cmd = self.list().ok_or("no direct list")?;
+        let arena = r.arena.get_or_init(|| {
+            let buffer = |bytes| super::sheet::buffer(&r.device, bytes, D3D12_HEAP_TYPE_DEFAULT);
+            let bytes = 64 << 20;
+            Ok(super::mesh_draw::Arena { scratch: buffer(bytes)?, args: buffer(32)?, bytes })
+        }).as_ref().map_err(|_| "scratch allocation failed")?;
+        let capacity = pair.layout.capacity(arena.bytes).ok_or("invalid group stride")?;
+        let (groups, source) = match work {
+            Work::Groups { count } => (count.min(PART), None),
+            Work::Indirect { kind: 3, address } => {
+                let address = r.space.title_address(address);
+                let (_, _, room, va) = r.space.buffer_place(address).ok_or("missing indirect buffer")?;
+                if room < 12 || va & 3 != 0 || va == 0 {
+                    return Err("invalid indirect uint3");
+                }
+                self.reach("NoMesh arguments", address, 12);
+                if let Some(touch) = self.touch() {
+                    touch.bytes(va, 12, false);
+                }
+                (1, Some(va))
+            }
+            _ => return Err("non-mesh draw on a mesh pipeline"),
+        };
+        // Building a deferred structure can release both sets of static CBVs.
+        // Settle both plans before binding either root namespace.
+        if !self.apart.is_empty() && made.plan.stages.iter().chain(&pair.producer.plan.stages).any(|s| !s.structures.is_empty()) {
+            // SAFETY: the current context owns this list.
+            unsafe { self.traces() };
+        }
+        // Include title UAV writes even if the title requested a mesh-only
+        // dependency. Prep reads the argument as a compute SRV, not as INDIRECT.
+        self.tracker.memory();
+        self.tracker.emit_said(&cmd);
+        // SAFETY: all PSOs share the graphics state's lifetime. The signature
+        // indices are fixed in rootsig, the chunk bounds in Layout.
+        unsafe {
+            if let Some(va) = source {
+                self.release_cbvs(Some(&cmd), 1);
+                self.sets[1].anew(0);
+                self.state = 0;
+                let signature = pair.prep.signature.as_ref().ok_or("no prep signature")?;
+                if !pair.prep.set(&cmd) {
+                    return Err("no prep PSO");
+                }
+                cmd.SetComputeRootSignature(signature);
+                arena.prepare(&cmd, va, capacity, pair.layout.max_primitives * 3);
+                self.tracker.cut_arguments();
+                if let Some((room, readback, at)) = r.diagnostics.diagnostic(&r.device, capacity) {
+                    cmd.CopyBufferRegion(readback, at, &arena.args, 28, 4);
+                    self.open.as_mut().unwrap().holds.push(room);
+                } else {
+                    r.why("Native NoMesh indirect diagnostics full");
+                }
+                self.tally.indirect += 1;
+            }
+            if !self.arguments_into(Some(&cmd), Pipe::Graphics, &pair.producer, quad, 1)
+                || !self.arguments(Some(&cmd), Pipe::Graphics, made, quad) {
+                return Err("incomplete producer or pixel bindings");
+            }
+            self.tracker.emit_said(&cmd);
+            let indirect = source.is_some();
+            for chunk in pair.layout.chunks(groups, arena.bytes).ok_or("invalid chunk plan")? {
+                if !pair.producer.set(&cmd) {
+                    return Err("producer PSO unavailable");
+                }
+                arena.produce(&cmd, chunk.base, chunk.count, indirect.then_some(&r.signatures[2]));
+                if !made.set(&cmd) {
+                    return Err("unpack PSO unavailable");
+                }
+                arena.draw(&cmd, chunk.vertices, indirect.then_some(&r.signatures[0]));
+                self.fixed.topology = Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0);
+            }
+            self.tracker.shaders(false, false, false, indirect, &pair.producer.plan);
+        }
+        self.active = Some(Pipe::Graphics);
+        Ok(())
     }
 
     /// What an entry of a table of the last draw or dispatch says, by the table's place among the root's parameters.
@@ -2637,7 +2746,8 @@ impl Recorder {
         }
         let Some(cmd) = commands(&self.open, list) else { return false };
         // SAFETY: a live buffer, a signature of ours; the caller's list.
-        unsafe { cmd.ExecuteIndirect(&r.signatures[kind], 1, buffer, at, None, 0) };
+        let Some(signature) = (if kind == 3 { r.mesh_signature.as_ref() } else { r.signatures.get(kind) }) else { return false };
+        unsafe { cmd.ExecuteIndirect(signature, 1, buffer, at, None, 0) };
         self.tally.indirect += 1;
         true
     }
@@ -3194,11 +3304,17 @@ impl Recorder {
 
     /// Sets a pipeline, its root signature and everything its plan names. `false`: it cannot run.
     unsafe fn arguments<'a>(&mut self, list: impl Into<Commands<'a>>, pipe: Pipe, made: &Made, quad: u32) -> bool {
-        let list = list.into();
+        // SAFETY: normal draws and dispatches use the matching D3D root namespace.
+        unsafe { self.arguments_into(list.into(), pipe, made, quad, usize::from(pipe != Pipe::Graphics)) }
+    }
+
+    /// The title's pipe selects its tables, constants and root addresses. A
+    /// translated mesh producer reads graphics arguments into compute roots.
+    unsafe fn arguments_into(&mut self, list: Commands<'_>, pipe: Pipe, made: &Made, quad: u32, n: usize) -> bool {
+        let source = usize::from(pipe != Pipe::Graphics);
         let state = self.checked.take().filter(|&(id, _)| id == std::ptr::from_ref(made) as usize)
             .map(|(_, state)| state).or_else(|| made.state().map(|s| s.as_raw() as usize));
         let (Some(state), Some(signature)) = (state, made.signature.as_ref()) else { return false };
-        let n = usize::from(pipe != Pipe::Graphics);
         // SAFETY: the caller's.
         let Some(roots) = (unsafe { pipe.roots(self.ctx) }) else {
             self.r.why("a draw or dispatch without the engine's layout");
@@ -3222,14 +3338,14 @@ impl Recorder {
                 // Avoid entering the rebuild path for unchanged bindings. An
                 // absent table still needs to clear any previous binding.
                 if self.v2 && self.r.fast_lookup {
-                    let t = &self.tables[n][i];
+                    let t = &self.tables[source][i];
                     let current = if layout == 0 { t.run == NONE && t.stamp == 0 } else { t.current(layout, ctx!(self, pipe.values().0 + 8 * i)) };
                     if current {
                         continue;
                     }
                 }
                 // SAFETY: the caller's.
-                unsafe { self.table(pipe, n, i, &roots) };
+                unsafe { self.table(pipe, source, i, &roots) };
             }
         }
         if !self.dedup || self.state != state {
@@ -3965,7 +4081,8 @@ impl Recorder {
 
     /// Sets what one program of a pipeline wants.
     #[expect(clippy::too_many_arguments, reason = "all of it is the draw's")]
-    unsafe fn stage(&mut self, list: Commands<'_>, pipe: Pipe, n: usize, slots: &SlotTable<'_>, plan: &Plan, stage: &StagePlan, quad: u32) {
+    unsafe fn stage(&mut self, list: Commands<'_>, pipe: Pipe, dest: usize, slots: &SlotTable<'_>, plan: &Plan, stage: &StagePlan, quad: u32) {
+        let n = usize::from(pipe != Pipe::Graphics);
         let r = self.shared();
         let nothing = r.nothing.va;
         let (_, constants, shader, unordered) = pipe.values();
@@ -3975,12 +4092,12 @@ impl Recorder {
             let mut shifts = 0u32;
             for v in &stage.raw_srvs {
                 let Some(i) = slots.table_at(v.slot) else {
-                    self.set(list, n, v.param, Kind::Shader, nothing);
+                    self.set(list, dest, v.param, Kind::Shader, nothing);
                     continue;
                 };
                 // The overlap tracker must still see the read on every watched list.
                 let stamp = self.tables[n][i].source(r.source_cache && !has_touch);
-                if let Some(shift) = self.sets[n].source(v.param, stamp, v.entry, 0) {
+                if let Some(shift) = self.sets[dest].source(v.param, stamp, v.entry, 0) {
                     shifts |= u32::from(shift) << (2 * v.shift_index);
                     continue;
                 }
@@ -3990,26 +4107,26 @@ impl Recorder {
                 }
                 let shift = (va % 16 / 4) as u8;
                 shifts |= u32::from(shift) << (2 * v.shift_index);
-                self.set(list, n, v.param, Kind::Shader, if va == 0 { nothing } else { va & !15 });
+                self.set(list, dest, v.param, Kind::Shader, if va == 0 { nothing } else { va & !15 });
                 if va != 0 {
-                    self.sets[n].remember(v.param, stamp, v.entry, 0, shift);
+                    self.sets[dest].remember(v.param, stamp, v.entry, 0, shift);
                 }
             }
             for v in &stage.structures {
                 let at = slots.table_at(v.slot).map_or(0, |i| self.structure_of(n, i, v.entry));
-                self.set(list, n, v.param, Kind::Shader, at);
+                self.set(list, dest, v.param, Kind::Shader, at);
                 if let Some(param) = v.places {
                     let places = r.rays.beside(at).map_or(nothing, |place| r.rays.pool() + place);
-                    self.set(list, n, param, Kind::Unordered, places);
+                    self.set(list, dest, param, Kind::Unordered, places);
                 }
             }
             if let Some(param) = stage.pool {
-                self.set(list, n, param, Kind::Unordered, r.rays.pool());
+                self.set(list, dest, param, Kind::Unordered, r.rays.pool());
             }
             for v in &stage.cbvs {
                 let table = slots.table_at(v.slot);
                 let stamp = table.map_or(0, |i| self.tables[n][i].source(r.source_cache));
-                if self.sets[n].source(v.param, stamp, v.entry, v.end).is_some() {
+                if self.sets[dest].source(v.param, stamp, v.entry, v.end).is_some() {
                     continue;
                 }
                 let (va, reusable) = table.map_or((0, false), |i| self.cbv_va(n, i, v.entry, v.end));
@@ -4021,9 +4138,9 @@ impl Recorder {
                         r.why_of("a program's constants that are nowhere", || format!("entry {} of table {}: {:?} says {}", v.entry, v.slot, c.map(|c| (c.slot, c.short)), r.of_record(c.map_or(0, |c| c.record))));
                     }
                 }
-                self.set(list, n, v.param, Kind::Constants, if va == 0 { nothing } else { va });
+                self.set(list, dest, v.param, Kind::Constants, if va == 0 { nothing } else { va });
                 if reusable {
-                    self.sets[n].remember(v.param, stamp, v.entry, v.end, 0);
+                    self.sets[dest].remember(v.param, stamp, v.entry, v.end, 0);
                 }
             }
             for (all, (first, count), values, kind) in
@@ -4044,12 +4161,12 @@ impl Recorder {
                             touch.bytes(va, overlap::UNSAID, matches!(kind, Kind::Unordered));
                         }
                     }
-                    self.set(list, n, v.param, kind, if va == 0 { nothing } else { va });
+                    self.set(list, dest, v.param, kind, if va == 0 { nothing } else { va });
                 }
             }
             if !stage.root_cbvs.is_empty() {
                 r.why("a root constant view of the title's");
-                stage.root_cbvs.iter().for_each(|v| self.set(list, n, v.param, Kind::Constants, nothing));
+                stage.root_cbvs.iter().for_each(|v| self.set(list, dest, v.param, Kind::Constants, nothing));
             }
             for (run, unordered) in stage.srvs.iter().map(|r| (r, false)).chain(stage.uavs.iter().map(|r| (r, true))) {
                 // Watched lists, half-format views and missing entries retain the full path.
@@ -4061,19 +4178,19 @@ impl Recorder {
                     if v.shift_index < 16 {
                         shifts |= shift << (2 * v.shift_index);
                     }
-                    self.set(list, n, run.param, Kind::Views, handle);
+                    self.set(list, dest, run.param, Kind::Views, handle);
                     continue;
                 }
                 let (slot, of_run) = self.run(n, slots, run, &stage.halves, unordered);
                 shifts |= of_run;
-                self.set(list, n, run.param, Kind::Views, r.views.card(slot).ptr);
+                self.set(list, dest, run.param, Kind::Views, r.views.card(slot).ptr);
             }
             for s in &stage.samplers {
                 // (All of them name the engine's sampler heap itself, by number.)
                 if s.slot != 0xff {
                     r.why("samplers out of a table");
                 }
-                self.set(list, n, s.param, Kind::Views, r.views.sampler_card(s.first).ptr);
+                self.set(list, dest, s.param, Kind::Views, r.views.sampler_card(s.first).ptr);
             }
             let Some(w) = &stage.words else { return };
             let count = (w.count as usize).min(64);
@@ -4118,31 +4235,31 @@ impl Recorder {
             }
             match w.at {
                 WordsAt::Constants { param } => {
-                    if self.dedup && matches!(self.sets[n].block(param, words), Some((_, true))) {
+                    if self.dedup && matches!(self.sets[dest].block(param, words), Some((_, true))) {
                         return;
                     }
                     let Some(list) = commands(&self.open, list) else { return };
-                    if n == 0 {
+                    if dest == 0 {
                         state_call!(list, SetGraphicsRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), 0));
                     } else {
                         state_call!(list, SetComputeRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), 0));
                     }
                 }
                 WordsAt::View { param } => {
-                    let block = if r.views.optimize() { self.sets[n].block(param, words) } else { None };
-                    if let Some((index, true)) = block && self.sets[n].uploaded[index] != 0 {
+                    let block = if r.views.optimize() { self.sets[dest].block(param, words) } else { None };
+                    if let Some((index, true)) = block && self.sets[dest].uploaded[index] != 0 {
                         // Another plan with this signature could have rebound this
                         // parameter. Check the actual binding even on an upload hit.
-                        self.set(list, n, param, Kind::Constants, self.sets[n].uploaded[index]);
+                        self.set(list, dest, param, Kind::Constants, self.sets[dest].uploaded[index]);
                         return;
                     }
                     let (at, to) = self.room(256, 256);
                     std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
                     let va = r.views.tables.va + at;
                     if let Some((index, _)) = block {
-                        self.sets[n].uploaded[index] = va;
+                        self.sets[dest].uploaded[index] = va;
                     }
-                    self.set(list, n, param, Kind::Constants, va);
+                    self.set(list, dest, param, Kind::Constants, va);
                 }
             }
         }

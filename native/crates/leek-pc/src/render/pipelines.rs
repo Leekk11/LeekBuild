@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -147,6 +147,8 @@ fn clock() -> u64 {
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
 struct State {
     state: ID3D12PipelineState,
+    /// The compute states retire with the last graphics state which used them.
+    nomesh: Option<Box<NoMesh>>,
     used: OnceLock<()>,
     born: Instant,
     /// How often lists had it set, while somebody wants to know ([`slow::begins`]).
@@ -385,6 +387,10 @@ impl Made {
         Some(&self.there()?.state)
     }
 
+    pub(super) fn nomesh(&self) -> Option<&NoMesh> {
+        self.there()?.nomesh.as_deref()
+    }
+
     fn there(&self) -> Option<&State> {
         // SAFETY: a box of [`Self::finish`]'s, or null. Who takes it away lets nobody have it who may still use it ([`Pipelines::turn`]).
         unsafe { self.state.load(Ordering::SeqCst).as_ref() }
@@ -458,12 +464,16 @@ impl Made {
 
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
+        self.finish_with(result, None)
+    }
+
+    fn finish_with(&self, result: Result<ID3D12PipelineState, String>, nomesh: Option<Box<NoMesh>>) {
         let mut done = lock(&self.done);
         self.since.store(0, Ordering::Release);
         match result {
             Ok(state) => {
                 let state = State {
-                    state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0),
+                    state, nomesh, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0),
                     #[cfg(test)]
                     released: None,
                 };
@@ -670,6 +680,8 @@ struct Shared {
     roots: AtomicUsize,
     plans: AtomicUsize,
     layouts: Access<HashMap<LayoutKey, Arc<Layout>>>,
+    /// None is the common argument preparer. Some(hash) is one producer per engine mesh program.
+    companions: Mutex<HashMap<Option<u64>, CompanionCell>>,
     queues: Mutex<Queues>,
     /// Something is in the queues, or it is over.
     work: Condvar,
@@ -769,6 +781,7 @@ struct LayoutKey {
     first: (Stage, usize),
     pixel: Option<(Stage, usize)>,
     inputs: bool,
+    unpack: bool,
 }
 
 struct Layout {
@@ -828,6 +841,7 @@ impl Pipelines {
             roots: AtomicUsize::new(0),
             plans: AtomicUsize::new(0),
             layouts: Access::new(HashMap::new(), super::prepare::fast()),
+            companions: Mutex::default(),
             queues: Mutex::default(),
             work: Condvar::new(),
             asked: AtomicU64::new(0),
@@ -1015,7 +1029,10 @@ impl Pipelines {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
-        recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name, _| Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name)))
+        recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name, _| {
+            let missing = recipe.missing(name, compiled, s.finished.get(), s.broken.get());
+            s.including_companions(&recipe.programs, compiled, missing, name)
+        })
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -1261,7 +1278,12 @@ impl Shared {
     fn ask(&self, of: &Pipeline, quad: bool, urgency: u8, next: bool) -> Arc<Made> {
         let quad = quad && of.compute.is_none();
         let made = find_or_describe(&self.all, of, quad, self.options.shared_lookup, |name| {
-            self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name))
+            self.describe(of, quad, name).unwrap_or_else(|why| {
+                if let Some(hash) = of.mesh && self.pack.no_mesh() {
+                    tracing::warn!(mesh = %format_args!("{hash:016x}"), reason = %why, "NoMesh shader unavailable, skipping draw");
+                }
+                Made::refused(why, name)
+            })
         });
         self.request(&made, urgency, next);
         made
@@ -1358,10 +1380,10 @@ impl Shared {
     }
 
     fn parts(&self, of: &Pipeline, quad: bool, programs: &Programs, description: Option<Name>) -> Result<(Arc<Layout>, Rectangles, Name), String> {
-        let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
+        let inputs = programs.nomesh.is_none() && programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
         let layout = self.layout(programs, inputs)?;
         let name = compiled::name(description.unwrap_or_else(|| compiled::name(NAMELESS, &key(of, quad))), &layout.bytes);
-        let rectangles = if of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) { Rectangles::GeometryStage } else { Rectangles::No };
+        let rectangles = if programs.nomesh.is_none() && of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) { Rectangles::GeometryStage } else { Rectangles::No };
         let lasting = layout.lasting;
         if !lasting && !self.said.swap(true, Ordering::AcqRel) {
             tracing::warn!("PC renderer: {programs}: a sampler that is not in the list; such pipelines are compiled anew in every run");
@@ -1377,7 +1399,7 @@ impl Shared {
             Pixel::MaskAlone => Some((Stage::Quad, &*QUAD_MASK_BINDINGS)),
         };
         let id = |(stage, b): (Stage, &Bindings)| (stage, std::ptr::from_ref(b) as usize);
-        let key = LayoutKey { first: id(first), pixel: pixel.map(id), inputs };
+        let key = LayoutKey { first: id(first), pixel: pixel.map(id), inputs, unpack: programs.nomesh.is_some() };
         if self.options.layouts && let Some(layout) = self.layouts.read(|all| all.get(&key).cloned()) {
             if self.options.timing {
                 self.restore.layouts.fetch_add(1, Ordering::Relaxed);
@@ -1386,8 +1408,9 @@ impl Shared {
         }
         let stages = [first, pixel.unwrap_or(first)];
         let stages = &stages[..1 + usize::from(pixel.is_some())];
-        let rootsig::Signature { bytes, plan } = rootsig::build(stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
-        let lasting = stages.iter().all(|(_, b)| sampler_places::lasting(&b.static_samplers));
+        let built = if key.unpack { rootsig::nomesh_graphics(pixel) } else { rootsig::build(stages, inputs) };
+        let rootsig::Signature { bytes, plan } = built.map_err(|e| format!("{programs}: {e}"))?;
+        let lasting = stages[usize::from(key.unpack)..].iter().all(|(_, b)| sampler_places::lasting(&b.static_samplers));
         let layout = Arc::new(self.signature(bytes, plan, lasting)?);
         if self.options.layouts {
             return Ok(self.layouts.write(|all| all.entry(key).or_insert(layout).clone()));
@@ -1568,7 +1591,14 @@ impl Shared {
         let (began, at_work) = (Instant::now(), AtWork::now());
         let mut hit = Hit::default();
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
-        let make = || recipe.make(self, &mut hit);
+        let mut nomesh = None;
+        let make = || {
+            if let Some((_, layout)) = &recipe.programs.nomesh {
+                let [prep, producer] = self.companions(&recipe.programs)?;
+                nomesh = Some(Box::new(NoMesh { layout: *layout, prep: prep.acquire(self)?, producer: producer.acquire(self)? }));
+            }
+            recipe.make(self, &mut hit)
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
         if !ahead && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
@@ -1601,7 +1631,10 @@ impl Shared {
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
         self.making.fetch_sub(1, Ordering::AcqRel);
-        made.finish(result);
+        if recipe.programs.nomesh.is_some() && let Err(why) = &result {
+            tracing::warn!(mesh = %format_args!("{:016x}", recipe.programs.first.hash), reason = %why, "NoMesh pipeline unavailable, skipping draw");
+        }
+        made.finish_with(result, nomesh);
         if there {
             lock(&self.there).push(made.clone());
         }
@@ -1686,6 +1719,85 @@ pub(super) enum Missing {
     Whole,
     /// The driver's compiler crashes on it ([`Broken`]): nobody makes it.
     Never,
+}
+
+/// The unpack draw owns the compute states through the same retirement fence as its graphics PSO.
+pub(super) struct NoMesh {
+    pub(super) layout: super::nomesh::Layout,
+    pub(super) producer: Arc<Made>,
+    pub(super) prep: Arc<Made>,
+}
+
+type CompanionCell = Arc<OnceLock<Result<Arc<Companion>, String>>>;
+
+/// One recipe per producer and one per device for indirect preparation. Only live graphics
+/// states hold strong references to the results, so eviction also releases these driver objects.
+struct Companion {
+    recipe: Recipe,
+    plan: Arc<Plan>,
+    live: Mutex<Weak<Made>>,
+}
+
+impl Companion {
+    fn acquire(&self, shared: &Shared) -> Result<Arc<Made>, String> {
+        let mut live = lock(&self.live);
+        if let Some(state) = live.upgrade() {
+            return Ok(state);
+        }
+        let (state, _) = self.recipe.make(shared, &mut Hit::default())?;
+        let made = Arc::new(Made::new(self.plan.clone(), Some(self.recipe.signature.clone()), Rectangles::No, None, self.recipe.name));
+        made.finish(Ok(state));
+        *live = Arc::downgrade(&made);
+        Ok(made)
+    }
+}
+
+impl Shared {
+    fn companions(&self, programs: &Programs) -> Result<[Arc<Companion>; 2], String> {
+        let (producer, _) = programs.nomesh.as_ref().ok_or("missing NoMesh compute program")?;
+        let bindings = &programs.first.bindings;
+        let get = |key: Option<u64>| {
+            let cell = lock(&self.companions).entry(key).or_default().clone();
+            cell.get_or_init(|| {
+                let (root, code, tag) = if key.is_some() {
+                    (rootsig::nomesh_producer(bindings)?, producer.clone(), b"NoMesh producer" as &[u8])
+                } else {
+                    (rootsig::nomesh_prep()?, self.pack.nomesh_prep()?, b"NoMesh arguments" as &[u8])
+                };
+                let lasting = key.is_none() || sampler_places::lasting(&bindings.static_samplers);
+                let layout = self.signature(root.bytes, root.plan, lasting)?;
+                let name = compiled::name(compiled::name(NAMELESS, tag), &layout.bytes);
+                // Both are private compute forms, never eligible for an alternate or a paired dispatch.
+                let first = Shader { stage: Stage::Compute, hash: key.unwrap_or_default(), code, bindings: bindings.clone() };
+                let recipe = Recipe {
+                    signature: layout.signature,
+                    programs: Programs { first, pixel: Pixel::None, nomesh: None, usual: false },
+                    graphics: None, rectangles: Rectangles::No, name, lasting, reserve_stream: self.options.stream,
+                };
+                Ok(Arc::new(Companion { recipe, plan: layout.plan, live: Mutex::default() }))
+            }).clone()
+        };
+        Ok([get(None)?, get(Some(programs.first.hash))?])
+    }
+
+    /// Both preparation paths need to notice a missing CS even when the graphics blob survived.
+    fn including_companions(&self, programs: &Programs, compiled: &Compiled, missing: Missing, name: Name) -> Result<(Missing, Name), String> {
+        let mut result = (missing, name);
+        if programs.nomesh.is_some() && missing != Missing::Never {
+            for cs in self.companions(programs)? {
+                let recipe = &cs.recipe;
+                let name = recipe.name_with(&recipe.programs.first.code, None);
+                let need = recipe.missing(name, compiled, self.finished.get(), self.broken.get());
+                if need == Missing::Never {
+                    return Ok((need, name));
+                }
+                if result.0 == Missing::Nothing || (result.0 == Missing::Rest && need == Missing::Whole) {
+                    result = (need, name);
+                }
+            }
+        }
+        Ok(result)
+    }
 }
 
 /// The pack and device are fixed for a scan. No graphics states or driver
@@ -1789,6 +1901,7 @@ impl Scan {
         let alternate = pair.alternate.as_ref().map(|code| compiled::name(name, mark(code))).filter(|&key| layout.lasting && compiled.has(key));
         let name = alternate.unwrap_or(name);
         let missing = Recipe::missing_for(layout.lasting, name, compiled, s.finished.get(), s.broken.get());
+        let (missing, name) = s.including_companions(&pair.programs, compiled, missing, name)?;
         Ok((missing != Missing::Nothing).then(|| Prepared {
             pair, signature: layout.signature.clone(), rectangles, name, alternate: alternate.is_some(), missing,
         }))
@@ -1814,6 +1927,11 @@ impl Prepared {
         let s = &*pipelines.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let pair = &self.pair;
+        // The ticket may describe a missing compute stage. Recheck all three under the
+        // ordinary keep path, because a sibling may already have compiled the shared CS.
+        if pair.programs.nomesh.is_some() {
+            return pipelines.keep_told(of, quad, begins);
+        }
         let recipe = Recipe {
             programs: pair.programs.clone(), signature: self.signature.clone(), rectangles: self.rectangles,
             graphics: of.graphics.as_ref().map(|g| s.state_of(g, quad)),
@@ -1880,6 +1998,8 @@ enum Pixel {
 struct Programs {
     first: Shader,
     pixel: Pixel,
+    /// For an unpack VS, first.bindings belongs to the original mesh stage, used by this CS alone.
+    nomesh: Option<(Code, super::nomesh::Layout)>,
     /// Whether they are asked for as they run as a rule: only then may they be packed.
     usual: bool,
 }
@@ -1934,7 +2054,18 @@ impl Programs {
             None if quad => Pixel::MaskAlone,
             None => Pixel::None,
         };
-        Ok(Self { first: shader(stage, hash)?, pixel, usual: p.form == 0 })
+        if stage == Stage::Mesh && pack.no_mesh() {
+            let (producer, _, layout) = pack.nomesh(hash)?;
+            let linked = match &pixel {
+                Pixel::None => None,
+                Pixel::Of(p) => Some(&*p.code),
+                Pixel::MaskAlone => Some(QUAD_MASK_SHADER),
+            };
+            let code = pack.nomesh_vertex(hash, linked)?;
+            let first = Shader { stage: Stage::Vertex, hash, code, bindings: producer.bindings };
+            return Ok(Self { first, pixel, nomesh: Some((producer.code, layout)), usual: false });
+        }
+        Ok(Self { first: shader(stage, hash)?, pixel, nomesh: None, usual: p.form == 0 })
     }
 
     fn trims(&self, first: &[u8], pixel: Option<&[u8]>) -> bool {
@@ -2121,12 +2252,19 @@ impl Recipe {
     /// Has the driver do what is missing. `Ok(false)`: nothing was, or it never will be made.
     fn keep(&self, pipelines: &Pipelines, compiled: &Compiled, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
         let s = &pipelines.shared;
+        let mut kept = false;
+        if self.programs.nomesh.is_some() {
+            for cs in s.companions(&self.programs)? {
+                let _guard = lock(&cs.live);
+                kept |= cs.recipe.keep(pipelines, compiled, begins)?;
+            }
+        }
         // (Its alternate goes by the same name here: whichever of the two is crashed on, both are left out.)
         let mut asked = None;
         self.with_code(&s.device, &s.pack, Some(compiled), |first, pixel, name, _| {
             let missing = self.missing(name, compiled, s.finished.get(), s.broken.get());
             if matches!(missing, Missing::Nothing | Missing::Never) {
-                return Ok(false);
+                return Ok(kept);
             }
             begins(*asked.get_or_insert(name), &self.programs);
             self.keep_selected(pipelines, compiled, Codes::Direct { first, pixel, trim: None }, name, missing)
@@ -2245,7 +2383,7 @@ impl Recipe {
             if let Some(stage) = self.rectangles.stage(first, pair)? {
                 stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, bytecode(stage));
             }
-            if self.programs.first.stage == Stage::Vertex {
+            if self.programs.first.stage == Stage::Vertex && self.programs.nomesh.is_none() {
                 inputs.extend(g.inputs.iter().map(element));
                 stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: inputs.as_ptr(), NumElements: inputs.len() as u32 });
                 stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, g.strip_cut);
@@ -2255,7 +2393,8 @@ impl Recipe {
             stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer);
             // (The newer of the two forms: it alone has the test against depth bounds.)
             stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth);
-            stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE(g.topology));
+            let topology = if self.programs.nomesh.is_some() { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE(g.topology) };
+            stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, topology);
             stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets);
             stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format);
             stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples);
@@ -2918,8 +3057,43 @@ pub(crate) mod tests {
     // On this machine's card (skipped where there is none, or no compiler for the small programs).
     // -------------------------------------------------------------------
 
+    /// Ask the installed SDK directly when tests may not start an external compiler.
+    pub(crate) fn compiled_in_process(profile: &str, source: &str) -> Option<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D::Dxc::*;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        use windows::core::{HSTRING, PCWSTR, s, w};
+
+        static CREATE: OnceLock<DxcCreateInstanceProc> = OnceLock::new();
+        // SAFETY: Load the SDK from its absolute path for the test process lifetime. Its export
+        // implements DxcCreateInstanceProc, and both input and output buffers outlive their reads.
+        unsafe {
+            let create = (*CREATE.get_or_init(|| {
+                let path = w!(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxcompiler.dll");
+                let module = LoadLibraryExW(path, None, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+                std::mem::transmute::<_, DxcCreateInstanceProc>(GetProcAddress(module, s!("DxcCreateInstance")))
+            }))?;
+            let mut raw = std::ptr::null_mut();
+            create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut raw).ok().unwrap();
+            let compiler = IDxcCompiler3::from_raw(raw);
+            let text = DxcBuffer { Ptr: source.as_ptr().cast(), Size: source.len(), Encoding: DXC_CP_UTF8.0 };
+            let profile = HSTRING::from(profile);
+            let args = [w!("-T"), PCWSTR(profile.as_ptr()), w!("-E"), w!("main")];
+            let result: IDxcResult = compiler.Compile(&text, Some(&args), None).unwrap();
+            if result.GetStatus().unwrap().is_err() {
+                let error = result.GetErrorBuffer().unwrap();
+                let bytes = std::slice::from_raw_parts(error.GetBufferPointer().cast::<u8>(), error.GetBufferSize());
+                panic!("DXC: {}", String::from_utf8_lossy(bytes));
+            }
+            let code = result.GetResult().unwrap();
+            Some(std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()).to_vec())
+        }
+    }
+
     /// A program of the finished programs' registers, compiled here.
     pub(crate) fn compiled(profile: &str, source: &str) -> Option<Vec<u8>> {
+        if std::env::var("LEEK_TEST_INPROCESS_DXC").as_deref() == Ok("1") {
+            return compiled_in_process(profile, source);
+        }
         const DXC: &str = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe";
         if !Path::new(DXC).exists() {
             eprintln!("skipped: no dxc at {DXC}");
@@ -2992,6 +3166,81 @@ pub(crate) mod tests {
         g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0;
         g.depth_format = DXGI_FORMAT_D32_FLOAT;
         g
+    }
+
+    #[test]
+    fn nomesh_prepares_and_reopens_three_private_pipeline_states() {
+        use super::super::compiled::{card, tests::folder};
+        use super::super::nomesh::{Layout, PREP, PRODUCER, UNPACK};
+        // A producer using the engine's constants, promoted CBV and raw SRV, texture table and
+        // sampler table. The deliberately invalid hardware override must never reach the driver.
+        let Some(cs) = compiled_in_process("cs_6_6", r"
+            cbuffer Base : register(b251, space1) { uint start; };
+            cbuffer Words : register(b0) { uint index; };
+            cbuffer Table : register(b128, space1) { float2 uv; };
+            ByteAddressBuffer data : register(t128, space1);
+            Texture2D<float4> tex : register(t0, space2);
+            SamplerState smp : register(s0, space2);
+            RWByteAddressBuffer output : register(u251, space1);
+            [numthreads(1,1,1)] void main(uint group : SV_GroupID) {
+                uint value = data.Load(index) + start + asuint(tex.SampleLevel(smp, uv, 0).x);
+                output.Store(group * 256, value);
+            }") else { eprintln!("NoMesh cache test requires the Windows SDK DXC library"); return };
+        let prep = compiled_in_process("cs_6_6", r"
+            cbuffer Limits : register(b251, space1) { uint capacity, stride, offset; };
+            ByteAddressBuffer input : register(t251, space1);
+            RWByteAddressBuffer output : register(u251, space1);
+            [numthreads(1,1,1)] void main() {
+                output.Store(0, min(input.Load(offset), capacity) * stride);
+            }").unwrap();
+        let vs = compiled_in_process("vs_6_6", r"
+            ByteAddressBuffer input : register(t251, space1);
+            float4 main(uint id : SV_VertexID) : SV_Position { return asfloat(input.Load4(id * 16)); }").unwrap();
+        let ps = compiled_in_process("ps_6_6", r"
+            cbuffer Words : register(b0) { float depth; };
+            float main() : SV_Depth { return depth; }").unwrap();
+        let layout = Layout::new(3, 1, 1, 0).unwrap();
+        let binds = Data {
+            roots: [vec![128], vec![128], vec![]], cbvs: vec![[128, 1, 0]], raw_srvs: vec![[128, 1, 2, 64]],
+            srvs: vec![[0, 1, 3, 2]], samplers: vec![[0, 255, 0, 1]], ..Data::of(MESH).with_words(1)
+        };
+        let pack = Arc::new(pack("nomesh-cache", &[
+            (0, 3, PREP, vec![], prep),
+            (1, 4, 0, Data::of(MESH).written(), vec![0; 8]),
+            (1, 4, PRODUCER, binds.written(), cs),
+            (1, 4, UNPACK, layout.encode(), vs),
+            (2, 2, 0, Data::of(PIXEL).with_words(1).written(), ps),
+        ]));
+        assert!(super::super::prepare::check_mesh_mode(&pack, false).is_err());
+        let of = Pipeline { mesh: Some(1), vertex: None, pixel: Some(2), compute: None, graphics: Some(depth_alone()), form: 0 };
+        let Some(_) = device() else { return };
+        let device = chosen_device(false);
+        let dir = folder("nomesh-cache");
+        let head = card(&device).unwrap();
+        let open = |threads| Pipelines::with(&device, pack.clone(), threads, Some(Compiled::open(&dir, head).unwrap())).unwrap();
+        let mut offline = open(0);
+        let scan = Scan::default();
+        let ticket = scan.check(&offline, &of, false).unwrap().unwrap();
+        assert_eq!(ticket.pair.programs.first.stage, Stage::Vertex);
+        assert_eq!(ticket.missing, Missing::Whole);
+        assert!(ticket.keep(&offline, &of, false).unwrap());
+        assert!(offline.finish_writes());
+        assert_eq!(offline.shared.compiled.as_ref().unwrap().len(), 3);
+        drop(offline);
+        let runtime = open(2);
+        assert!(scan.check(&runtime, &of, false).unwrap().is_none());
+        assert_eq!(runtime.missing(&of, false).unwrap().0, Missing::Nothing);
+        let made = runtime.get(&of, false);
+        assert!(made.wait(Duration::from_secs(30)).is_some(), "{:?}", made.failed());
+        assert_eq!(made.plan.stages[0].stage, Stage::Pixel);
+        let pair = made.nomesh().unwrap();
+        assert_eq!(pair.layout, layout);
+        assert!(pair.prep.state().is_some() && pair.producer.state().is_some());
+        let mesh = &pair.producer.plan.stages[0];
+        assert_eq!(mesh.stage, Stage::Mesh);
+        assert_eq!((mesh.cbvs.len(), mesh.raw_srvs.len(), mesh.srvs.len(), mesh.samplers.len()), (1, 1, 1, 1));
+        drop(runtime);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

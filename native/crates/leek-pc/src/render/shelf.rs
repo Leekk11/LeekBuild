@@ -70,10 +70,31 @@ impl Ring {
 pub(crate) struct Room {
     ring: Arc<Mutex<Ring>>,
     id: u64,
+    diagnostic: Option<(ID3D12Resource, u64, u32)>,
 }
 
 impl Drop for Room {
     fn drop(&mut self) {
+        // The list's fence has retired, so this dword can be read without
+        // ever blocking recording or mapping an in-flight allocation.
+        if let Some((buffer, at, capacity)) = &self.diagnostic {
+            let mut mapped = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: *at as usize, End: *at as usize + 4 };
+            // SAFETY: a private readback slot held until after Unmap.
+            unsafe {
+                if buffer.Map(0, Some(&range), Some(&mut mapped)).is_ok() {
+                    let flag = mapped.cast::<u8>().add(range.Begin).cast::<u32>().read();
+                    buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+                    if flag != 0 {
+                        static CLAMPS: AtomicU64 = AtomicU64::new(0);
+                        let total = CLAMPS.fetch_add(1, Relaxed) + 1;
+                        if total.is_power_of_two() {
+                            tracing::warn!(total, capacity, "Native NoMesh indirect count clamped or unsupported dimensions skipped");
+                        }
+                    }
+                }
+            }
+        }
         lock(&self.ring).over(self.id);
     }
 }
@@ -108,7 +129,15 @@ impl Shelf {
         let count = if taken.is_some() { &self.went } else { &self.full };
         count.fetch_add(1, Relaxed);
         let (id, at) = taken?;
-        Some((Room { ring: self.ring.clone(), id }, buffer, at))
+        Some((Room { ring: self.ring.clone(), id, diagnostic: None }, buffer, at))
+    }
+
+    /// A separate shelf used exclusively for NoMesh readback. Like rows,
+    /// each flag belongs to one list until that list's fence retires.
+    pub(super) fn diagnostic(&self, device: &ID3D12Device, capacity: u32) -> Option<(Room, &ID3D12Resource, u64)> {
+        let buffer = self.buffer.get_or_init(|| sheet::buffer(device, SHELF, D3D12_HEAP_TYPE_READBACK).ok()).as_ref()?;
+        let (id, at) = lock(&self.ring).take(4)?;
+        Some((Room { ring: self.ring.clone(), id, diagnostic: Some((buffer.clone(), at, capacity)) }, buffer, at))
     }
 
     /// So many bytes of it are taken.

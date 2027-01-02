@@ -129,6 +129,8 @@ mod interphigh;
 mod lower;
 mod made;
 mod meshexact;
+mod nomesh;
+pub use nomesh::{link_nomesh, nomesh_prep, translate_nomesh};
 mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};

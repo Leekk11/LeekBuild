@@ -3,10 +3,21 @@
 //! whole pack (from Darner's `native/programs.rs`, GPL-3.0-or-later). A program that cannot be made is left out: the native program leaves out what is drawn with it and says so in its log.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
 
 use super::making::Task;
+
+/// Keep all artifacts of both paths across mode changes. The executable,
+/// runtime DLLs and process locks stay in the shared Native directory.
+pub(super) fn directory(root: &Path, description: &str) -> PathBuf {
+    if super::preflight::kind(description).parse::<larp_pack::Card>().is_ok_and(|c| c.no_mesh) {
+        root.join("nomesh")
+    } else {
+        root.to_owned()
+    }
+}
 
 /// The programs that could not be made, each with its reason; beside the pack, for a report of a fault.
 const MISSING: &str = "render.pack.missing.txt";

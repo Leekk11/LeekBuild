@@ -1034,14 +1034,23 @@ fn compiler_caches(
     Ok((compiled, finished(device, Some(folder), true), drawn))
 }
 
+/// A stale pack must never send a hardware mesh program to a NoMesh device.
+pub(super) fn check_mesh_mode(pack: &Pack, no_mesh: bool) -> Result<(), String> {
+    if pack.no_mesh() != no_mesh {
+        return Err(format!("PC renderer: render.pack NoMesh={} differs from selected NoMesh={no_mesh}; rebuild the Native pack", pack.no_mesh()));
+    }
+    Ok(())
+}
+
 /// Compiles everything that is missing. This is all such a process does; behind [`super::card`].
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     let (threads, prefetch) = filling::compiler_budget(threads, Memory::now());
     filling::watch(Memory::is_too_much);
-    let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
+    let card::Card { device, graphics, no_mesh, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let folder = folder(places).ok_or("PC renderer: pipelines cannot be kept")?;
     let (compiled, finished, mut drawn) = compiler_caches(device, graphics, &folder)?;
     let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
+    check_mesh_mode(&pack, *no_mesh)?;
     if prefetch {
         pack.read_ahead();
     }

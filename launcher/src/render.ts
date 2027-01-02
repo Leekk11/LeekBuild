@@ -340,7 +340,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (isNrChild && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
-  if ((key === 'nativeRtTreeDistance' || key === 'nativeSteadyIndirectLight') && state.config.launch.engine !== 'native') {
+  if ((key === 'nativeRtTreeDistance' || key === 'nativeSteadyIndirectLight' || key === 'nativeNomesh') && state.config.launch.engine !== 'native') {
     return { disabled: true, offHint: t('Only applies to the Native rendering engine.') }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {

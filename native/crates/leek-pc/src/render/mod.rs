@@ -30,6 +30,9 @@ mod cached;
 pub(crate) mod canvas;
 mod capture;
 mod card;
+#[path = "../../../../../crates/larp-shader-pack/src/nomesh.rs"]
+pub mod nomesh;
+mod mesh_draw;
 mod cardawake;
 pub(crate) mod clock;
 pub(crate) mod compared;

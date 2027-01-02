@@ -71,6 +71,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_NATIVE_PREPARE_MODE",
     "LARP_RT_TREE_DISTANCE",
     "LARP_STEADY_INDIRECT_LIGHT",
+    "LARP_NATIVE_NOMESH",
     "LARP_LOG",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
@@ -303,6 +304,9 @@ fn build_for_adapter(
                 child.env("LARP_RT_TREE_DISTANCE", "4");
             }
             _ => {}
+        }
+        if config.launch.native_nomesh {
+            child.env("LARP_NATIVE_NOMESH", "1");
         }
         if config.launch.native_steady_indirect_light {
             child.env("LARP_STEADY_INDIRECT_LIGHT", "1");

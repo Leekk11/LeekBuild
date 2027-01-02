@@ -22,6 +22,9 @@ mod handed;
 mod memory;
 pub use memory::{check as check_memory, worker_limit};
 mod ours;
+mod nomesh;
+mod hardware;
+use larp_shader::nomesh::{PRODUCER, UNPACK, PREP, LINKED};
 
 const TAG: &[u8; 8] = b"HUSTLER2";
 const HEAD: u64 = 16;
@@ -54,13 +57,14 @@ pub struct Card {
     pub wine: bool,
     /// Darner f45d664 (GPL-3.0-or-later). DXR 1.1 is unavailable on this card.
     pub no_rays: bool,
+    pub no_mesh: bool,
 }
 
 impl Card {
     /// What else it is, by the words [`Card`]'s own word has for it.
-    fn also(&mut self) -> [(&'static str, &mut bool); 6] {
-        let Self { half, blackwell, rdna2, rx_9000, wine, no_rays, .. } = self;
-        [("half", half), ("blackwell", blackwell), ("rdna2", rdna2), ("rx9000", rx_9000), ("wine", wine), ("without-rays", no_rays)]
+    fn also(&mut self) -> [(&'static str, &mut bool); 7] {
+        let Self { half, blackwell, rdna2, rx_9000, wine, no_rays, no_mesh, .. } = self;
+        [("half", half), ("blackwell", blackwell), ("rdna2", rdna2), ("rx9000", rx_9000), ("wine", wine), ("without-rays", no_rays), ("without-mesh", no_mesh)]
     }
 }
 
@@ -250,9 +254,12 @@ pub fn recipe(card: Card) -> String {
         all.update(&(b.len() as u64).to_le_bytes()).update(b);
     };
     part(card.to_string().as_bytes());
-    larp_shader::sources().iter().for_each(|s| part(s.as_bytes()));
+    hardware::sources(larp_shader::sources(), card.no_mesh, &mut part);
     part(&emit::settings_hash(&emit::effective_settings()));
-    MAKER.iter().for_each(|s| part(s.as_bytes()));
+    hardware::sources(&MAKER, card.no_mesh, &mut part);
+    if card.no_mesh {
+        part(include_bytes!("nomesh.rs"));
+    }
     part(CALIBRATION);
     if wide_pixels(card.amd, card.lanes) {
         part(include_str!("ballots.rs").as_bytes());
@@ -367,6 +374,9 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
         HwStage::Cs => Stage::Compute,
         _ => Stage::Pixel,
     };
+    if tight.no_mesh && stage == Stage::Mesh {
+        return nomesh::program(hash, container, &native);
+    }
     // The translated version contains the live HDR branch and serves SDR too.
     // An unrelated hand-written replacement would silently omit that branch.
     let calibration = emit::hdr_join::needs_layer_constants(hash);
@@ -451,6 +461,7 @@ fn beside(own: &ours::Native, out: &mut Vec<Result<Made, Missing>>) {
 pub struct Tight {
     pairs: HashSet<Vec<(String, u32, u8)>>,
     no_rays: bool,
+    no_mesh: bool,
 }
 
 impl Tight {
@@ -460,7 +471,7 @@ impl Tight {
 
     pub fn of<'a>(containers: impl Iterator<Item = &'a [u8]>, card: Card) -> Self {
         let (mut handed, mut taken) = (HashSet::new(), HashSet::new());
-        for container in containers.filter(|_| card.nvidia) {
+        for container in containers.filter(|_| card.nvidia && !card.no_mesh) {
             let Some(outputs) = handed::stage(container) else { continue };
             let Ok(values) = handed::declared(container, outputs) else { continue };
             if values.iter().map(|v| v.2.count_ones()).sum::<u32>() > Self::ENOUGH && handed::halves(container, outputs) {
@@ -468,7 +479,7 @@ impl Tight {
             }
         }
         handed.retain(|values| taken.contains(values));
-        Self { pairs: handed, no_rays: card.no_rays }
+        Self { pairs: handed, no_rays: card.no_rays, no_mesh: card.no_mesh }
     }
 
     fn has(&self, container: &[u8], stage: Stage) -> bool {
@@ -691,7 +702,7 @@ impl Pack {
             }
             (at, whole) = (at + size, whole + ENTRY);
             // (Pairs are made again: they are numbered in one go.)
-            if key.2 != JOINED {
+            if !matches!(key.2, JOINED | LINKED) {
                 list.insert(key, entry);
             }
         }
@@ -719,7 +730,7 @@ impl Pack {
         for row in rows.as_chunks::<{ ENTRY as usize }>().0 {
             let Some(one) = Entry::read(row) else { return Ok(()) };
             let (hash, _, form) = one.0;
-            if form != JOINED && !changed.contains(&hash) && !self.list.contains_key(&one.0) {
+            if !matches!(form, JOINED | LINKED) && !changed.contains(&hash) && !self.list.contains_key(&one.0) {
                 programs.entry(hash).or_default().push(one);
             }
         }
@@ -755,6 +766,9 @@ impl Pack {
 
     /// What was made of program `hash` before, if all of it was.
     fn kept(&mut self, hash: u64) -> std::io::Result<Option<Vec<Made>>> {
+        if self.list.contains_key(&(hash, Stage::Mesh, PRODUCER)) {
+            return nomesh::kept(self, hash);
+        }
         let of = |stage| self.list.get(&(hash, stage, USUAL)).map(|e| (stage, *e));
         let alone = [Stage::Vertex, Stage::Compute, Stage::Mesh].into_iter().find_map(of);
         let there: Vec<_> = match (alone, of(Stage::Pixel), of(Stage::Quad)) {
@@ -840,7 +854,7 @@ impl State<'_> {
             self.failed = Some(e);
             return;
         }
-        self.went.made[m.stage as usize] += usize::from(m.form == USUAL);
+        self.went.made[m.stage as usize] += usize::from(matches!(m.form, USUAL | PRODUCER));
         self.went.joined += usize::from(m.form == JOINED);
         self.went.packed += usize::from(m.form == PACKED);
         self.went.reflections += usize::from(m.form == REFLECTIONS);
@@ -926,6 +940,10 @@ pub fn make<C: AsRef<[u8]> + Sync>(
             _ => {}
         }
     }
+    if card.no_mesh {
+        nomesh::prepare(&mut pack, check)?;
+    }
+    let links = Mutex::new(nomesh::Links::default());
     let tight = Tight::of(containers.iter().map(|c| c.1), card);
     let state = Mutex::new(State { pack, went: Went::default(), failed: None, forms: HashMap::new(), pixels: HashMap::new(), large: BTreeMap::new() });
     let hold = || state.lock().unwrap_or_else(|e| e.into_inner());
@@ -944,6 +962,19 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         };
         let is_kept = kept.is_some();
         let made = kept.map_or_else(|| program(hash, container, &tight).into_iter().map(|m| checked(m, check)).collect(), |kept| kept.into_iter().map(Ok).collect::<Vec<_>>());
+        if card.no_mesh {
+            // If either shader was rejected, publish neither half.
+            let incomplete = made.iter().any(|m| m.as_ref().is_err_and(|e| e.stage == Some(Stage::Mesh)));
+            if !incomplete {
+                let programs = nomesh::Links::collect(hash, container, made.iter().flatten());
+                if !programs.is_empty() {
+                    links.lock().unwrap_or_else(|e| e.into_inner()).add(programs);
+                }
+            }
+            let mut state = hold();
+            made.into_iter().filter(|m| !incomplete || m.is_err()).for_each(|m| state.add(m, is_kept));
+            return;
+        }
         // (Ours are the whole program and stand in no pair that needs this.)
         let good = || made.iter().filter_map(|m| m.as_ref().ok()).filter(|m| m.form == USUAL);
         let first = good().next().filter(|m| !m.ours);
@@ -964,7 +995,17 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     };
     let mut all = each(containers.len(), threads, &program, &|done| tell(done as u64, total));
 
-    if all.is_ok() {
+    if all.is_ok() && card.no_mesh {
+        let links = links.into_inner().unwrap_or_else(|e| e.into_inner());
+        let pairs = links.pairs();
+        let link = |n: usize| {
+            let made = checked(pairs[n].make(), check);
+            hold().add(made, false);
+        };
+        let from = containers.len() as u64;
+        all = each(pairs.len(), threads, &link, &|done| tell(from + (total - from) * done as u64 / pairs.len().max(1) as u64, total));
+    }
+    if all.is_ok() && !card.no_mesh {
         let (pixels, large) = {
             let mut state = hold();
             (std::mem::take(&mut state.pixels), std::mem::take(&mut state.large))
@@ -997,13 +1038,14 @@ mod tests {
 
     mod packed;
 
-    const CARD: Card = Card { nvidia: true, amd: false, lanes: 32, half: true, blackwell: false, rdna2: false, rx_9000: false, wine: false, no_rays: false };
+    const CARD: Card = Card { nvidia: true, amd: false, lanes: 32, half: true, blackwell: false, rdna2: false, rx_9000: false, wine: false, no_rays: false, no_mesh: false };
     /// The card is the process's, not a test's: whoever sets one holds this.
     static CARD_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_kind_of_card_is_one_word() {
-        for card in [CARD, Card { no_rays: true, ..CARD }, Card { nvidia: false, amd: true, lanes: 64, ..Card::default() }, Card { nvidia: false, amd: false, lanes: 16, ..Card::default() }] {
+        assert_eq!(Card { no_mesh: true, ..CARD }.to_string(), "nvidia-32+half+without-mesh");
+        for card in [CARD, Card { no_mesh: true, ..CARD }, Card { no_mesh: true, no_rays: true, ..CARD }, Card { no_rays: true, ..CARD }, Card { nvidia: false, amd: true, lanes: 64, ..Card::default() }, Card { nvidia: false, amd: false, lanes: 16, ..Card::default() }] {
             assert_eq!(card.to_string().parse(), Ok(card));
         }
         assert_eq!("".parse::<Card>(), Err(()));
@@ -1015,19 +1057,20 @@ mod tests {
     #[test]
     fn native_recipes_follow_current_maker_and_card_capabilities() {
         let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let now = recipe(CARD);
+        let nomesh = Card { no_mesh: true, ..CARD };
+        let now = recipe(nomesh);
         let mut expected = blake3::Hasher::new();
         let mut part = |b: &[u8]| { expected.update(&(b.len() as u64).to_le_bytes()).update(b); };
-        part(CARD.to_string().as_bytes());
+        part(nomesh.to_string().as_bytes());
         larp_shader::sources().iter().for_each(|s| part(s.as_bytes()));
         part(&emit::settings_hash(&emit::effective_settings()));
-        for name in ["lib.rs", "bindings.rs", "handed.rs", "ours.rs"] {
+        for name in ["lib.rs", "bindings.rs", "handed.rs", "ours.rs", "nomesh.rs"] {
             part(&std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name)).unwrap());
         }
         part(CALIBRATION);
         assert_eq!(now.lines().next().unwrap(), format!("all {}", expected.finalize().to_hex()));
-        assert_eq!(now, recipe(CARD));
-        for card in [Card { no_rays: true, ..CARD }, Card { nvidia: false, amd: true, lanes: 64, ..CARD }] {
+        assert_eq!(now, recipe(nomesh));
+        for card in [CARD, Card { no_rays: true, ..CARD }, Card { nvidia: false, amd: true, lanes: 64, ..CARD }] {
             let then = recipe(card);
             assert!(Before { pack: Path::new(""), recipe: &then }.changed(&now).is_none());
         }

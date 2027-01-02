@@ -2365,6 +2365,8 @@ export default {
   "Auto uses 1x on Series S and 4x on Series X / PS5 Pro. 1x saves GPU/BVH cost in forests.": "Авто: 1x на Series S и 4x на Series X / PS5 Pro. Режим 1x снижает нагрузку на GPU и BVH в лесах.",
   "1x (Faster)": "1x (Быстрее)",
   "4x (Detailed)": "4x (Чётче)",
+  "Native NoMesh (Experimental)": "Native NoMesh (Эксперимент)",
+  "Emulates Mesh Shaders via Compute + Vertex for GTX 10/16 and RX 5000. Enable to test on RTX or RDNA2+. Off selects the mode automatically.": "Эмуляция Mesh Shaders через Compute + Vertex для GTX 10/16 и RX 5000. Включите для теста на RTX или RDNA2+. Если выключено, режим выбирается автоматически.",
   "Steady Indirect Light (Native)": "Стабильный непрямой свет (Native)",
   "Reduces GI flicker on small objects. Changing this refreshes Native pipelines on next launch.": "Убирает мерцание непрямого освещения на мелких объектах. Переключение обновит конвейеры Native при следующем запуске.",
   "Only applies to the Native rendering engine.": "Работает только с движком рендеринга Native.",

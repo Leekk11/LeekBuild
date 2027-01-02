@@ -2275,6 +2275,8 @@ export default {
   "Auto uses 1x on Series S and 4x on Series X / PS5 Pro. 1x saves GPU/BVH cost in forests.": "자동은 Series S에서 1x, Series X / PS5 Pro에서 4x를 사용합니다. 1x는 숲에서 GPU/BVH 부하를 줄입니다.",
   "1x (Faster)": "1x (더 빠름)",
   "4x (Detailed)": "4x (더 선명함)",
+  "Native NoMesh (Experimental)": "Native NoMesh (실험적)",
+  "Emulates Mesh Shaders via Compute + Vertex for GTX 10/16 and RX 5000. Enable to test on RTX or RDNA2+. Off selects the mode automatically.": "GTX 10/16 및 RX 5000에서 Compute + Vertex로 메시 셰이더를 에뮬레이션합니다. RTX 또는 RDNA2+에서 테스트하려면 켜세요. 끄면 자동 선택됩니다.",
   "Steady Indirect Light (Native)": "안정적인 간접광 (Native)",
   "Reduces GI flicker on small objects. Changing this refreshes Native pipelines on next launch.": "작은 물체의 GI 깜빡임을 줄입니다. 변경하면 다음 실행 시 Native 파이프라인을 갱신합니다.",
   "Only applies to the Native rendering engine.": "Native 렌더링 엔진에만 적용됩니다.",

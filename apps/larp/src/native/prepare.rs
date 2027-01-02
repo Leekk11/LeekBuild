@@ -156,8 +156,8 @@ fn name(card: &str, folder: &Path, steady: bool) -> String {
 
 /// [`name`]; `leaves`: with the build for leaves. Without it the name is what it was before there was one.
 fn name_with(card: &str, folder: &Path, steady: bool, leaves: bool) -> String {
-    let file = |name: &str| {
-        let is = std::fs::metadata(folder.join(name)).ok();
+    let file = |path: PathBuf| {
+        let is = std::fs::metadata(path).ok();
         let time = is
             .as_ref()
             .and_then(|m| {
@@ -169,12 +169,13 @@ fn name_with(card: &str, folder: &Path, steady: bool, leaves: bool) -> String {
             .map_or(0, |t| t.as_nanos());
         format!("{} {time}", is.map_or(0, |m| m.len()))
     };
+    let data = super::programs::directory(folder, card);
     let mut of = [
         card,
         &folder.to_string_lossy(),
-        &file("render.pack"),
-        &file("render.pipelines"),
-        &file("D3D12/D3D12Core.dll"),
+        &file(data.join("render.pack")),
+        &file(data.join("render.pipelines")),
+        &file(folder.join("D3D12/D3D12Core.dll")),
         if steady { "steady=1" } else { "steady=0" },
     ]
     .join("\n");
@@ -245,8 +246,19 @@ impl Job {
         })
     }
 
+    pub(super) fn artifacts(&self) -> PathBuf {
+        super::programs::directory(self.folder(), &self.card)
+    }
+
+    /// Keep the helper and play process on the preflight-selected pack.
+    /// A helper can be delayed until after gameplay has finished.
+    pub(super) fn apply_paths(&self, command: &mut Command) {
+        command.env("LARP_PC_RENDER_PACK", self.artifacts().join("render.pack"))
+            .env("LARP_CACHE_DIR", &self.cache);
+    }
+
     fn list_paths(&self) -> impl Iterator<Item = PathBuf> {
-        [self.folder().join(super::making::LIST)]
+        [self.artifacts().join(super::making::LIST)]
             .into_iter()
             .chain(LISTS.map(|list| self.cache.join(list)))
     }
@@ -268,7 +280,7 @@ impl Job {
     }
 
     fn marker_valid(&self, filename: &str) -> bool {
-        let note = std::fs::read_to_string(self.folder().join(filename)).unwrap_or_default();
+        let note = std::fs::read_to_string(self.artifacts().join(filename)).unwrap_or_default();
         let known = note
             .trim()
             .split_once(' ')
@@ -309,8 +321,8 @@ impl Job {
         stop.check()?;
         self.check_room()?;
         if rebuild {
-            let _ = std::fs::remove_file(self.folder().join(DONE_FAST));
-            let _ = std::fs::remove_file(self.folder().join(DONE_BALANCED));
+            let _ = std::fs::remove_file(self.artifacts().join(DONE_FAST));
+            let _ = std::fs::remove_file(self.artifacts().join(DONE_BALANCED));
         }
         let (first, last, reached) = (
             !self.has_list(),
@@ -337,7 +349,7 @@ impl Job {
             Ok(0)
         } else if mode != PrepareMode::Full && (reached.get() || last.get().target_reached(mode)) {
             if let Some(marker) = mode.partial_marker() {
-                super::put(&self.folder().join(marker), self.fingerprint().as_bytes())?;
+                super::put(&self.artifacts().join(marker), self.fingerprint().as_bytes())?;
             }
             let fin = last.get();
             let (_, total) = fin.progress_for(mode);
@@ -384,7 +396,7 @@ impl Job {
         self.check_room()?;
         super::room_for(self.folder(), super::PROGRAMS, "the Native pipeline list")?;
         super::make_list(
-            self.folder(),
+            &self.artifacts(),
             &game,
             &super::list::lists_in(&self.cache.join("pipelines")),
             false,
@@ -404,6 +416,7 @@ impl Job {
     /// Has everything compiled that is missing; whether nothing is, afterwards, which is written down then.
     fn compile(&self, priority: u32, rebuild: bool, look: &dyn Fn(Far) -> bool) -> Result<bool> {
         let mut other = Command::new(&self.program);
+        self.apply_paths(&mut other);
         larp_core::ensure_outside_repo(self.folder())?;
         other
             .current_dir(self.folder())
@@ -437,7 +450,7 @@ impl Job {
         }
         let whole = came?;
         if whole {
-            super::put(&self.folder().join(DONE), of.as_bytes())?;
+            super::put(&self.artifacts().join(DONE), of.as_bytes())?;
         }
         Ok(whole)
     }
@@ -1043,6 +1056,21 @@ mod tests {
             assert_eq!(Job::read(&given).unwrap(), job);
         }
         assert!(Job::read(&[]).is_err());
+    }
+
+    #[test]
+    fn nomesh_artifacts_are_disjoint_from_hardware_even_for_the_same_adapter() {
+        let at = Scratch::new("nomesh");
+        let hardware = Job { card: "RTX, driver 1, programs for nvidia-32+half".into(), ..job(&at.0) };
+        let forced = Job { card: format!("{}+without-mesh", hardware.card), ..hardware.clone() };
+        assert_eq!(hardware.artifacts(), hardware.folder());
+        assert_eq!(forced.artifacts(), hardware.folder().join("nomesh"));
+        assert_ne!(hardware.fingerprint(), forced.fingerprint());
+        assert_ne!(hardware.list_paths().next(), forced.list_paths().next());
+        let mut command = Command::new(&forced.program);
+        forced.apply_paths(&mut command);
+        let pack = command.get_envs().find(|(k, _)| *k == "LARP_PC_RENDER_PACK").unwrap().1.unwrap();
+        assert_eq!(Path::new(pack), forced.artifacts().join("render.pack"));
     }
 
     #[test]

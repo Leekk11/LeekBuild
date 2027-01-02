@@ -95,6 +95,7 @@ pub(super) struct Card {
     pci_device: u32,
     radeon: Option<Radeon>,
     traces: bool,
+    pub(super) no_mesh: bool,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
 }
@@ -499,6 +500,7 @@ pub(super) fn make() -> Result<(), String> {
                 continue;
             }
         };
+        tracing::info!(mesh_shader_tier = can.mesh_tier(), no_mesh = can.no_mesh(), "Native mesh mode");
         super::guard::for_card(said.VendorId, said.DeviceId);
         super::driver::leaves_programs(&device, said.VendorId);
         tracing::info!("PC renderer: {name} (LUID {id:016x}) uses {}", upload.description());
@@ -523,7 +525,7 @@ pub(super) fn make() -> Result<(), String> {
         if let Some(kind) = radeon {
             tracing::info!("PC renderer: AMD {kind:?} ({:#06x}), using safe ray structure builds", said.DeviceId);
         }
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, pci_device: said.DeviceId, radeon, traces: can.traces(), _samplers: samplers });
+        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, pci_device: said.DeviceId, radeon, traces: can.traces(), no_mesh: can.no_mesh(), _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })

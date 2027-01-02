@@ -38,6 +38,20 @@ function runHandlers(context, ...names) {
   runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), context)
 }
 
+test('Native NoMesh is a separate experimental rendering toggle', async () => {
+  const ru = (await import('../src/locales/ru.ts')).default
+  const field = launchFields.find(f => f.key === 'nativeNomesh')
+  assert.equal(field.control, 'toggle')
+  assert.equal(ru[field.label], 'Native NoMesh (Эксперимент)')
+  assert.match(ru[field.description], /Compute \+ Vertex.*GTX 10\/16.*RX 5000.*RTX.*RDNA2\+.*автоматически/)
+  assert.match(JSON.stringify(settingsSections(definitions)), /nativeNomesh/)
+  const app = { ...controls, config: { launch: { engine: 'classic' } }, isNvidiaGpu: () => true, settingValue: () => 'default', t }
+  runHandlers(app, 'getFieldDimState')
+  assert.ok(app.getFieldDimState('nativeNomesh').disabled)
+  app.config.launch.engine = 'native'
+  assert.equal(app.getFieldDimState('nativeNomesh').disabled, false)
+})
+
 test('Resolution fallback matches the native catalog and prefers the live definitions', () => {
   const native = title.split('key: "resolution"')[1].split('when: When::')[0]
   const sizes = [...native.matchAll(/c\("(\d+x\d+)"/g)].map(m => m[1])

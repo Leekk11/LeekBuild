@@ -444,6 +444,11 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// Private NoMesh helper programs bind a raw buffer on t251, a register
+    /// otherwise reserved for the last ray acceleration structure.
+    pub scratch_srv: bool,
+    /// Preserve the console group shape through lowering and optimization.
+    pub scratch: Option<crate::nomesh::Layout>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -563,6 +568,8 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            scratch_srv: false,
+            scratch: None,
             geometry: None,
             user_data: 0,
             row_zero: None,
@@ -1129,7 +1136,8 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        // A position now reaches a raw store, outside strict_outputs' analysis.
+        let fast_fp = self.scratch.is_none() && super::shader_opt() & super::FAST_FP != 0;
         self.m.set_fast_fp(fast_fp);
         let strict_outputs: Vec<u32> = self
             .outputs
@@ -1192,6 +1200,7 @@ impl Shader {
             // The tune table's `mesh_fold: Off` keeps the program's mesh group as it is
             // (larp-more-better v0.6.3, GPL-3.0-or-later); its other modes take the fold.
             if self.mesh.is_some()
+                && self.scratch.is_none()
                 && super::by_hash::current_tune().and_then(|tv| tv.mesh_fold)
                     != Some(super::by_hash::tune_table::MeshFoldMode::Off)
                 && self.try_fold_mesh_wave32(passes)
@@ -1282,6 +1291,14 @@ impl Shader {
             && self.m.reads_promoted_rows()
         {
             self.hide_promoted_rows(index);
+        }
+        // Only the lowering needs the console mesh signature. The CS has no
+        // graphics signatures or mesh stage metadata.
+        if self.scratch.is_some() {
+            self.mesh = None;
+            self.inputs.clear();
+            self.outputs.clear();
+            self.prims.clear();
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1384,7 +1401,7 @@ impl Shader {
                 let mut list = Vec::new();
                 for (slot, _) in self.root_srvs.clone() {
                     let id = list.len() as u32;
-                    let rtas = super::sites::is_rtas_slot(slot);
+                    let rtas = !self.scratch_srv && super::sites::is_rtas_slot(slot);
                     let (u, shape, extra) = if rtas {
                         let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
                         let p = self.m.ptr(ty);

@@ -69,12 +69,24 @@ pub fn written(s: &HostShader, native: &NativeProgram) -> Result<Vec<u8>, String
 /// Only the selected RenoDX compute and pixel translations may bind our live calibration buffer.
 /// It is a host descriptor in a separate space, never a game root CBV.
 pub(crate) fn written_for(s: &HostShader, native: &NativeProgram, hash: Option<u64>) -> Result<Vec<u8>, String> {
+    written_inner(s, native, hash, false)
+}
+
+pub(crate) fn producer(s: &HostShader, native: &NativeProgram) -> Result<Vec<u8>, String> {
+    if (s.stage, native.stage) != (HwStage::Cs, HwStage::Ms) || s.root_cbvs.contains(&251) || s.root_uavs.contains(&251) {
+        return Err("NoMesh producer conflicts with the private scratch registers".to_owned());
+    }
+    written_inner(s, native, None, true)
+}
+
+fn written_inner(s: &HostShader, native: &NativeProgram, hash: Option<u64>, producer: bool) -> Result<Vec<u8>, String> {
     let is_hdr = matches!(s.stage, HwStage::Cs | HwStage::Ps)
         && hash.is_some_and(larp_shader::emit::hdr_join::needs_layer_constants);
     let stage = match s.stage {
         HwStage::Vs => 4,
         HwStage::Ps => 5,
         HwStage::Ms => 6,
+        HwStage::Cs if producer => 6,
         HwStage::Cs => 7,
         other => return Err(format!("a program of stage {other:?}")),
     };
@@ -82,6 +94,12 @@ pub(crate) fn written_for(s: &HostShader, native: &NativeProgram, hash: Option<u
         return Err("it reads the game's memory by address, which the renderer has no list for".to_owned());
     }
     let declarations = declared(&s.dxil)?;
+    // Only the private registers have independent root parameters. All
+    // public descriptors must still pass the ordinary validation below.
+    let mut declarations = declarations;
+    if producer {
+        declarations.retain(|d| !matches!((d.kind, d.space, d.first, d.last), (2 | 7, 1, 251, 251)));
+    }
     let calibration = is_hdr && declarations.iter().any(is_reno4_cbv);
     if let Some(what) = missing_register(s, &declarations, calibration) {
         return Err(format!("its code binds {what}, which nothing here fills"));

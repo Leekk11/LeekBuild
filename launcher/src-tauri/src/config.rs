@@ -146,6 +146,9 @@ pub struct LaunchOptions {
     pub native_rt_tree_distance: String,
     /// `LARP_STEADY_INDIRECT_LIGHT=1`: steadier indirect GI history in Native (refreshes pipelines).
     pub native_steady_indirect_light: bool,
+    /// Force Native compute/vertex emulation. False leaves selection to the adapter probe.
+    #[serde(default)]
+    pub native_nomesh: bool,
 }
 
 impl LaunchOptions {
@@ -158,6 +161,7 @@ impl LaunchOptions {
             engine: defaults.engine,
             mfg_unlocker: defaults.mfg_unlocker,
             nomesh: defaults.nomesh,
+            native_nomesh: defaults.native_nomesh,
             ultimate_edition: defaults.ultimate_edition,
             vice_city_pack: defaults.vice_city_pack,
             game_language: defaults.game_language,
@@ -177,6 +181,7 @@ impl LaunchOptions {
             engine: local.engine.clone(),
             mfg_unlocker: local.mfg_unlocker.clone(),
             nomesh: local.nomesh,
+            native_nomesh: local.native_nomesh,
             ultimate_edition: local.ultimate_edition,
             vice_city_pack: local.vice_city_pack,
             game_language: local.game_language.clone(),
@@ -242,6 +247,7 @@ impl Default for LaunchOptions {
             hitch_detail: false,
             native_rt_tree_distance: "auto".into(),
             native_steady_indirect_light: false,
+            native_nomesh: false,
         }
     }
 }

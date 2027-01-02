@@ -49,6 +49,7 @@ mod perm;
 #[path = "lower/rr_raw.rs"]
 mod rr_raw;
 use super::meshexact::MeshExact;
+use super::nomesh::{self, SCRATCH};
 
 type Why = &'static str;
 
@@ -5765,6 +5766,7 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            s.scratch = nomesh::LAYOUT.get();
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -7008,7 +7010,9 @@ impl<'a> Lower<'a> {
                 .count()
                 >= 2;
         // The title's own root constant buffers go without: no stale read of one is known.
-        if self.s.root_cbvs.iter().any(|r| r.0 >= super::shader::PROMOTED_CBV_BASE)
+        let is_scratch = self.s.scratch.is_some();
+        let public_slot = |slot| !is_scratch || slot != SCRATCH;
+        if self.s.root_cbvs.iter().any(|r| public_slot(r.0) && r.0 >= super::shader::PROMOTED_CBV_BASE)
             && user_zero_wanted(self.x.native.stage)
             && promoted_row_zero()
         {
@@ -7018,7 +7022,7 @@ impl<'a> Lower<'a> {
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
-        let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).filter(|&r| public_slot(r)).collect();
         let mut promoted_cbvs: Vec<(u8, u8, u32)> = self
             .promoted_cbvs
             .iter()
@@ -7067,7 +7071,7 @@ impl<'a> Lower<'a> {
             .collect();
         promoted_table_uavs.sort_unstable_by_key(|&(u_reg, _, _, _)| u_reg);
         let packed_shifts = self.packed_shifts && root_srvs.contains(&super::shader::SLOT_TABLES);
-        let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let root_uavs = self.s.root_uavs.iter().map(|r| r.0).filter(|&r| public_slot(r)).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         let dxil = {
@@ -7217,6 +7221,10 @@ impl<'a> Lower<'a> {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
                 };
+                let g = if self.s.scratch.is_some() {
+                    let base = nomesh::constant(&mut self.s, 0);
+                    self.s.m.bin(self.s.entry, Bin::Add, g, base)
+                } else { g };
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
@@ -10294,7 +10302,7 @@ impl<'a> Lower<'a> {
         let tight = self.mesh_mode == MeshExact::Off && threads != 0
             && self.s.threads == Some([threads, 1, 1])
             && *BOUNDS.get_or_init(|| env_switch_on("LARP_MESH_THREAD_BOUNDS"));
-        if tight || !fits(mesh) {
+        if self.s.scratch.is_none() && (tight || !fits(mesh)) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
             if !fits(mesh) {
@@ -10323,8 +10331,11 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if self.s.scratch.is_some() {
+            self.scratch_counts(v, p);
+        } else {
+            self.s.op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         self.mesh_counted(e);
         let skip_pass0 = !self.mesh_mode.counts() && self.mesh_all_lanes_export_prim();
         self.mesh_pre_cull_with(mesh, p, false, skip_pass0);
@@ -10332,6 +10343,18 @@ impl<'a> Lower<'a> {
             self.mesh_fallback_group();
         }
         Ok(())
+    }
+
+    /// One writer for the header, even for the fallback counts. Unwritten
+    /// primitives in the declared range are initialized with the cull bit.
+    fn scratch_counts(&mut self, vertices: V, primitives: V) {
+        let flat = self.mesh_thread();
+        let zero = self.s.m.i32(0);
+        let first = self.s.m.cmp(self.cur, pred::EQ, flat, zero);
+        let at = self.begin_guarded(Some(first));
+        nomesh::store(&mut self.s, self.cur, zero, 0, 0, vertices);
+        nomesh::store(&mut self.s, self.cur, zero, 0, 4, primitives);
+        self.end_guarded(at, &[]);
     }
 
     /// True when every control-flow path from entry to any exit (or loop header that
@@ -10418,6 +10441,13 @@ impl<'a> Lower<'a> {
             let guard = (always || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
+            if let Some(layout) = self.s.scratch {
+                let culled = self.s.m.i32(1 << 31);
+                nomesh::store(&mut self.s, self.cur, index, 4, layout.indices, culled);
+                self.mesh_wrote(2);
+                self.end_guarded(at, &[]);
+                continue;
+            }
             self.s.op(
                 self.cur,
                 "emitIndices",
@@ -21043,6 +21073,20 @@ impl<'a> Lower<'a> {
             } else {
                 id as u32
             };
+            if let Some(layout) = self.s.scratch {
+                let el = &elements(self, primitive)[id];
+                let offset = el.row.ok_or("unallocated mesh export")? * 16 + u32::from(el.col + col) * 4;
+                let (start, rows) = if primitive {
+                    (layout.primitives, layout.primitive_rows)
+                } else {
+                    (layout.vertices, layout.vertex_rows)
+                };
+                let flat = self.mesh_thread();
+                let bits = if suffix == ".f32" { self.as_int(x) } else { x };
+                nomesh::store(&mut self.s, self.cur, flat, rows * 16, start + offset, bits);
+                self.mesh_wrote(u8::from(primitive));
+                continue;
+            }
             let mut args = vec![
                 self.s.m.i32(output_id),
                 self.s.m.i32(0),
@@ -21134,6 +21178,20 @@ impl<'a> Lower<'a> {
         // count is culled (live), or counted (verify).
         let culled = self.mesh_check_primitive(flat, culled, indices);
         let c = self.cur;
+        if let Some(layout) = self.s.scratch {
+            let mut packed = indices[0];
+            for (index, shift) in [(indices[1], 8), (indices[2], 16)] {
+                let shift = self.s.m.i32(shift);
+                let byte = self.s.m.bin(c, Bin::Shl, index, shift);
+                packed = self.s.m.bin(c, Bin::Or, packed, byte);
+            }
+            let flag = self.s.m.i32(1 << 31);
+            let word = self.s.m.select(c, culled, flag, packed);
+            nomesh::store(&mut self.s, c, flat, 4, layout.indices, word);
+            self.mesh_wrote(2);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));

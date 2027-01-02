@@ -86,6 +86,7 @@ export interface LaunchOptions {
   hitchDetail: boolean
   nativeRtTreeDistance: 'auto' | '1x' | '4x'
   nativeSteadyIndirectLight: boolean
+  nativeNomesh: boolean
 }
 
 export interface DoctorRecommendation {

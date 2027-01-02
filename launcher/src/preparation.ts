@@ -4,7 +4,7 @@ import { state } from './state'
 // Only a completed, non-legacy run for these inputs can establish readiness.
 function preparationPaths(): string {
   const { gameDir, larpExe, dataDir, cacheDir, shaderReplace } = state.config.paths
-  return JSON.stringify([gameDir, larpExe, dataDir, cacheDir, shaderReplace, state.config.launch.engine, state.config.launch.nomesh])
+  return JSON.stringify([gameDir, larpExe, dataDir, cacheDir, shaderReplace, state.config.launch.engine, state.config.launch.nomesh, state.config.launch.nativeNomesh])
 }
 
 function preparationInputs(profile = state.config.launch.console): string {

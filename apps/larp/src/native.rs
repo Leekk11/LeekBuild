@@ -415,16 +415,22 @@ impl Native<'_> {
             program: program.clone(),
             threads: self.threads,
             log: Some(log),
+            cache: programs::directory(&config.cache_dir, &card),
             card,
-            cache: config.cache_dir.clone(),
             steady: prepare::steady_light(
                 &settings_text(&config.data_dir.join(TITLE).join("settings.ini")),
                 std::env::var("LARP_STEADY_INDIRECT_LIGHT").ok().as_deref(),
             ),
         };
+        let artifacts = job.artifacts();
+        if artifacts != folder {
+            larp_core::ensure_outside_repo(&artifacts)?;
+            std::fs::create_dir_all(&artifacts)?;
+        }
+        let folder = artifacts.as_path();
         let prepare_mode = prepare::PrepareMode::from_env();
         let missing = rebuild || !making::missing(folder, &source, &making::STEPS).is_empty();
-        let list = list::lists_in(&config.cache_dir.join("pipelines"));
+        let list = list::lists_in(&job.cache.join("pipelines"));
         let compile = rebuild
             || missing
             || !list::has_record(&folder.join(making::LIST))
@@ -457,7 +463,7 @@ impl Native<'_> {
         let system =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
                 .join("System32");
-        parts::cpp_runtime(folder, self.title, &system)?;
+        parts::cpp_runtime(self.folder, self.title, &system)?;
         stop.check()?;
         self.make_program(&program, stop)?;
         stop.check()?;
@@ -465,6 +471,7 @@ impl Native<'_> {
             job.check_room()?;
             let mut other = job.command("native-prepare")?;
             self.around(&mut other, luid);
+            job.apply_paths(&mut other);
             other
                 .env(prepare::PREPARE_MODE_ENV, prepare_mode.as_str())
                 .arg(std::process::id().to_string())
@@ -618,6 +625,7 @@ impl Native<'_> {
     ) -> Result<Start> {
         let mut run = Command::new(program);
         self.around(&mut run, luid);
+        job.apply_paths(&mut run);
         if prepare_mode != prepare::PrepareMode::Full
             && !job.is_done()
             && std::env::var_os("LARP_PC_RENDER_PREPARE").is_none()
@@ -669,6 +677,7 @@ impl Native<'_> {
         if code == 0 && !job.is_done() {
             let mut other = job.command("native-later")?;
             self.around(&mut other, luid);
+            job.apply_paths(&mut other);
             follow::keep_our_output();
             if let Err(e) = prepare::spawn_later(self.folder, other) {
                 eprintln!("native: pipeline updates deferred until next start ({e})");

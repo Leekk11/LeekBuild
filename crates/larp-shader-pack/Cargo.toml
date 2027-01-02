@@ -24,7 +24,7 @@ windows = { workspace = true, optional = true, features = [
 
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
-host = ["dep:windows"]
+host = ["dep:windows", "windows/Win32_Graphics_Direct3D_Fxc"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
 

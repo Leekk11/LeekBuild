@@ -34,6 +34,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::bindings::Bindings;
 use super::desc::Stage;
+use super::nomesh::{self, Layout, PRODUCER, UNPACK, PREP, LINKED};
 use super::theirs;
 
 const TAG: &[u8; 8] = b"HUSTLER2";
@@ -422,8 +423,46 @@ impl Pack {
         Some(Code(Source::Mapped { at: 0, len: map.len, map: Arc::new(map) }))
     }
 
+    /// One mandatory prep kernel distinguishes these packs from hardware
+    /// packs even if no mesh container could be translated.
+    pub(super) fn no_mesh(&self) -> bool {
+        self.entry((0, Stage::Compute, PREP)).is_some()
+    }
+
+    pub(super) fn nomesh_prep(&self) -> Result<Code, String> {
+        self.entry((0, Stage::Compute, PREP)).map(|e| self.code(e))
+            .ok_or_else(|| "NoMesh indirect kernel missing, rebuild the Native pack".to_owned())
+    }
+
+    /// The private forms deliberately bypass overrides, mods and packed
+    /// halves. An MS bytecode replacement cannot stand in for either stage.
+    fn emulated(&self, hash: u64) -> Result<(&Entry, &Entry, Layout), String> {
+        let pair = || {
+            let cs = self.entry((hash, Stage::Mesh, PRODUCER))?;
+            let vs = self.entry((hash, Stage::Mesh, UNPACK))?;
+            Some((cs, vs, Layout::decode(self.binding_bytes(vs))?))
+        };
+        pair().ok_or_else(|| format!("NoMesh: missing or invalid producer/unpack pair for mesh {hash:016x}"))
+    }
+
+    pub(super) fn nomesh(&self, hash: u64) -> Result<(Program, Code, Layout), String> {
+        let (cs, vs, layout) = self.emulated(hash)?;
+        let producer = Program { code: self.code(cs), bindings: self.bindings(cs)? };
+        Ok((producer, self.code(vs), layout))
+    }
+
+    pub(super) fn nomesh_vertex(&self, hash: u64, pixel: Option<&[u8]>) -> Result<Code, String> {
+        let (_, vs, _) = self.emulated(hash)?;
+        let linked = pixel.and_then(|ps| nomesh::linked_key(hash, ps))
+            .and_then(|key| self.entry((key, Stage::Mesh, LINKED)));
+        Ok(self.code(linked.unwrap_or(vs)))
+    }
+
     /// Whether it has a finished program `hash` of `stage`.
     pub(super) fn has(&self, hash: u64, stage: Stage) -> bool {
+        if stage == Stage::Mesh && self.no_mesh() {
+            return self.emulated(hash).is_ok();
+        }
         self.entry((hash, stage, USUAL)).is_some()
     }
 
@@ -457,6 +496,9 @@ impl Pack {
 
     /// [`Self::find`] with the reason.
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
+        if stage == Stage::Mesh && self.no_mesh() {
+            return self.nomesh(hash).map(|p| p.0);
+        }
         let marked = self.marked(hash, stage);
         if !marked && stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
             return Ok(Program { code: p.code(e), bindings: p.bindings(e)? });
@@ -477,6 +519,11 @@ impl Pack {
     /// Exactly the code program() would select, including title overrides and
     /// binding validation, without taking another reference to the map or bindings.
     pub(super) fn code_len(&self, hash: u64, stage: Stage) -> Option<usize> {
+        if stage == Stage::Mesh && self.no_mesh() {
+            let (cs, _, _) = self.emulated(hash).ok()?;
+            self.read(cs).as_ref().ok()?;
+            return Some(cs.code);
+        }
         let marked = self.marked(hash, stage);
         if !marked && stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
             return Some(e.code);
@@ -536,6 +583,7 @@ impl Pack {
     /// Program `hash` of `stage` in second form `form` ([`REFLECTIONS`] and on), with what that one binds, which may be other than what the usual
     /// form does. None where the pack has no such form, `Err` where its binding data does not read.
     pub fn second(&self, hash: u64, stage: Stage, form: u8) -> Option<Result<Program, String>> {
+        if stage == Stage::Mesh && self.no_mesh() { return None; }
         if form == TITLES && self.marked(hash, stage) {
             return Some(self.program(hash, stage));
         }
@@ -583,6 +631,7 @@ impl Pack {
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
     /// What it reads stands with the usual form.
     pub fn joined(&self, key: u64, stage: Stage) -> Option<Code> {
+        if stage == Stage::Mesh && self.no_mesh() { return None; }
         if self.overlay(key,stage).is_some(){return None}
         self.entry((key, stage, JOINED)).map(|e| self.code(e))
     }
@@ -590,6 +639,7 @@ impl Pack {
     /// The code of program `hash` with its 16-bit values packed, where the pack has it so; what it reads stands with the usual form. (Of a folder:
     /// `<hash>.<stage>-packed.dxil`.) None where the title's own runs in the place of one of ours: only ours is there packed.
     pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
+        if stage == Stage::Mesh && self.no_mesh() { return None; }
         if stage == Stage::Compute || self.marked(hash, stage) || self.overlay(hash,stage).is_some() || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
             return None;
         }
@@ -636,7 +686,10 @@ impl Pack {
 
     /// The programs it has as they are.
     pub fn programs(&self) -> impl Iterator<Item = (u64, Stage)> + '_ {
-        self.programs.iter().filter(|e| e.form == USUAL).map(|e| (e.hash, e.stage))
+        let nomesh = self.no_mesh();
+        self.programs.iter().filter(move |e| {
+            e.form == if nomesh && e.stage == Stage::Mesh { PRODUCER } else { USUAL }
+        }).map(|e| (e.hash, e.stage))
     }
 }
 
@@ -700,7 +753,16 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if form == USUAL || form == JOINED || form == PACKED || SECOND.contains(&form) {
+        let private = matches!((hash, stage, form), (0, Stage::Compute, PREP) | (_, Stage::Mesh, PRODUCER | UNPACK | LINKED));
+        if private {
+            // Validate the metadata and bytecode together before trusting a
+            // capacity. A shortened stride could let a valid CS write past it.
+            let payload = &file[at as usize..end.unwrap() as usize];
+            if code == 0 || blake3::hash(payload).as_bytes()[..24] != file[e + 24..e + 48] {
+                return Err(format!("NoMesh: corrupt form {form} for {hash:016x}"));
+            }
+        }
+        if private || form == USUAL || form == JOINED || form == PACKED || SECOND.contains(&form) {
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, read: OnceLock::new() });
         }
     }
@@ -733,7 +795,8 @@ pub(crate) mod tests {
             out.extend([*stage, *form, 0, 0]);
             out.extend((code.len() as u32).to_le_bytes());
             out.extend(at.to_le_bytes());
-            out.extend([0xee; 24]);
+            let mut checksum = blake3::Hasher::new();
+            out.extend(&checksum.update(bindings).update(code).finalize().as_bytes()[..24]);
             out.extend((bindings.len() as u32).to_le_bytes());
             out.extend([0; 4]);
             at += (bindings.len() + code.len()) as u64;
@@ -755,6 +818,32 @@ pub(crate) mod tests {
         // (Mapped, it cannot go: the next run of the test writes over it.)
         let _ = std::fs::remove_file(&path);
         pack
+    }
+
+    #[test]
+    fn nomesh_uses_only_complete_private_pairs_even_for_overridden_hashes() {
+        let hash = 0xadb3_ace5_98f9_5ee2;
+        let layout = Layout::new(32, 48, 3, 1).unwrap();
+        let data = [
+            (0, 3, PREP, vec![], b"prep".to_vec()),
+            (hash, 4, USUAL, Data::of(MESH).written(), b"legacy".to_vec()),
+            (hash, 4, PRODUCER, Data::of(MESH).written(), b"cs".to_vec()),
+            (hash, 4, UNPACK, layout.encode(), b"vs".to_vec()),
+        ];
+        let complete = pack("nomesh-complete", &data);
+        assert!(complete.no_mesh() && complete.has(hash, Stage::Mesh));
+        assert_eq!(&*complete.nomesh_prep().unwrap(), b"prep");
+        assert_eq!(&*complete.program(hash, Stage::Mesh).unwrap().code, b"cs");
+        assert_eq!(complete.code_len(hash, Stage::Mesh), Some(2));
+        let (_, vs, read) = complete.nomesh(hash).unwrap();
+        assert_eq!((&*vs, read), (&b"vs"[..], layout));
+        assert_eq!(complete.programs().collect::<Vec<_>>(), [(hash, Stage::Mesh)]);
+        let partial = pack("nomesh-partial", &data[..3]);
+        assert!(!partial.has(hash, Stage::Mesh));
+        assert!(partial.find(hash, Stage::Mesh).is_none());
+        let mut bad = written(&data);
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(index(&bad).is_err());
     }
 
     #[test]

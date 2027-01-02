@@ -350,6 +350,12 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['auto', 'Auto'], ['1x', '1x (Faster)'], ['4x', '4x (Detailed)']],
   },
   {
+    key: 'nativeNomesh',
+    label: 'Native NoMesh (Experimental)',
+    description: 'Emulates Mesh Shaders via Compute + Vertex for GTX 10/16 and RX 5000. Enable to test on RTX or RDNA2+. Off selects the mode automatically.',
+    control: 'toggle',
+  },
+  {
     key: 'nativeSteadyIndirectLight',
     label: 'Steady Indirect Light (Native)',
     description: 'Reduces GI flicker on small objects. Changing this refreshes Native pipelines on next launch.',
@@ -651,6 +657,7 @@ export const advancedEngineFields: string[] = [
   'dlssInt8',
   'nativeRtTreeDistance',
   'nativeSteadyIndirectLight',
+  'nativeNomesh',
   'upscaler_sharpener',
   'asyncCompute',
   'smartMipStream',

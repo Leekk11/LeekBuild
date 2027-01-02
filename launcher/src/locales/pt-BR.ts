@@ -2071,6 +2071,8 @@ export default {
   "Auto uses 1x on Series S and 4x on Series X / PS5 Pro. 1x saves GPU/BVH cost in forests.": "Auto usa 1x no Series S e 4x no Series X / PS5 Pro. 1x economiza GPU/BVH em florestas.",
   "1x (Faster)": "1x (Mais rápido)",
   "4x (Detailed)": "4x (Detalhado)",
+  "Native NoMesh (Experimental)": "Native NoMesh (Experimental)",
+  "Emulates Mesh Shaders via Compute + Vertex for GTX 10/16 and RX 5000. Enable to test on RTX or RDNA2+. Off selects the mode automatically.": "Emula Mesh Shaders via Compute + Vertex para GTX 10/16 e RX 5000. Ative para testar em RTX ou RDNA2+. Desativado, o modo é automático.",
   "Steady Indirect Light (Native)": "Luz indireta estável (Native)",
   "Reduces GI flicker on small objects. Changing this refreshes Native pipelines on next launch.": "Reduz a cintilação de GI em objetos pequenos. Alterar isso atualiza os pipelines Native na próxima inicialização.",
   "Only applies to the Native rendering engine.": "Aplica-se apenas ao motor de renderização Native.",

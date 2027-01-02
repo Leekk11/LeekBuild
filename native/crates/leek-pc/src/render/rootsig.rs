@@ -158,11 +158,41 @@ impl Cache {
 }
 
 fn uncached(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Result<Signature, String> {
-    let mut params = Params { items: Vec::new(), static_cbv };
+    build_with_prefix(stages, inputs, Params { items: Vec::new(), static_cbv })
+}
+
+/// Private parameters come first, so their indices are independent of the title bindings.
+/// The remaining parameters follow the regular allocation and spilling rules.
+pub(super) fn nomesh_producer(mesh: &Bindings) -> Result<Signature, String> {
+    let mut params = Params { items: Vec::new(), static_cbv: static_cbv() };
+    params.view(Stage::Compute, D3D12_ROOT_PARAMETER_TYPE_UAV, 251);
+    params.add(D3D12_SHADER_VISIBILITY_ALL, Param::Constants { count: 1, register: 251, space: ADDRESS_SPACE });
+    let mut signature = build_with_prefix(&[(Stage::Compute, mesh)], false, params)?;
+    // The device sees compute visibility but the recorder reads the original mesh arguments.
+    signature.plan.stages[0].stage = Stage::Mesh;
+    Ok(signature)
+}
+
+pub(super) fn nomesh_graphics(pixel: Option<(Stage, &Bindings)>) -> Result<Signature, String> {
+    let mut params = Params { items: Vec::new(), static_cbv: static_cbv() };
+    params.view(Stage::Vertex, D3D12_ROOT_PARAMETER_TYPE_SRV, 251);
+    build_with_prefix(pixel.as_slice(), false, params)
+}
+
+pub(super) fn nomesh_prep() -> Result<Signature, String> {
+    let mut params = Params { items: Vec::new(), static_cbv: false };
+    params.view(Stage::Compute, D3D12_ROOT_PARAMETER_TYPE_SRV, 251);
+    params.view(Stage::Compute, D3D12_ROOT_PARAMETER_TYPE_UAV, 251);
+    params.add(D3D12_SHADER_VISIBILITY_ALL, Param::Constants { count: 3, register: 251, space: ADDRESS_SPACE });
+    let bytes = serialize(&params, &[], D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
+    Ok(Signature { bytes, plan: Plan { slot_entries: Vec::new(), system: None, reno4: None, stages: Vec::new(), dwords: params.words() } })
+}
+
+fn build_with_prefix(stages: &[(Stage, &Bindings)], inputs: bool, mut params: Params) -> Result<Signature, String> {
     let mut plans: Vec<StagePlan> = stages.iter().map(|&(stage, b)| empty(stage, b)).collect();
 
     // One kind of parameter after the other, each for all stages: the order is that of the module's notes.
-    for ((plan, &(stage, b)), behind_view) in plans.iter_mut().zip(stages).zip(words_in_views(stages)) {
+    for ((plan, &(stage, b)), behind_view) in plans.iter_mut().zip(stages).zip(words_in_views(stages, params.words())) {
         let count = b.word_count();
         if count > 0 {
             let at = if behind_view { WordsAt::View { param: params.words_view(stage) } } else { WordsAt::Constants { param: params.constants(stage, count) } };
@@ -224,9 +254,9 @@ fn uncached(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Re
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
-fn words_in_views(stages: &[(Stage, &Bindings)]) -> Vec<bool> {
+fn words_in_views(stages: &[(Stage, &Bindings)], reserved: u32) -> Vec<bool> {
     let mut views = vec![false; stages.len()];
-    let mut total: u32 = stages.iter().map(|(_, b)| b.word_count() + others(b)).sum::<u32>() + if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 };
+    let mut total: u32 = reserved + stages.iter().map(|(_, b)| b.word_count() + others(b)).sum::<u32>() + if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 };
     let mut longest: Vec<usize> = (0..stages.len()).collect();
     longest.sort_by_key(|&i| std::cmp::Reverse(stages[i].1.word_count()));
     for i in longest {
@@ -324,7 +354,7 @@ fn static_samplers_with(b: &Bindings, seen: D3D12_SHADER_VISIBILITY, wide: bool)
 /// A root parameter, without D3D12's pointers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Param {
-    Constants { count: u32 },
+    Constants { count: u32, register: u32, space: u32 },
     View { kind: D3D12_ROOT_PARAMETER_TYPE, register: u32, space: u32, flags: D3D12_ROOT_DESCRIPTOR_FLAGS },
     Table { kind: D3D12_DESCRIPTOR_RANGE_TYPE, register: u32, count: u32, space: u32, flags: D3D12_DESCRIPTOR_RANGE_FLAGS },
 }
@@ -342,7 +372,7 @@ impl Params {
     }
 
     fn constants(&mut self, stage: Stage, count: u32) -> u32 {
-        self.add(visibility(stage), Param::Constants { count })
+        self.add(visibility(stage), Param::Constants { count, register: 0, space: WORDS_SPACE })
     }
 
     /// The words behind an address: memory of the recorder's, written for this draw and never again.
@@ -390,7 +420,7 @@ impl Params {
         self.items
             .iter()
             .map(|(_, p)| match p {
-                Param::Constants { count } => *count,
+                Param::Constants { count, .. } => *count,
                 Param::View { .. } => VIEW_WORDS,
                 Param::Table { .. } => TABLE_WORDS,
             })
@@ -416,9 +446,9 @@ fn serialize(params: &Params, samplers: &[D3D12_STATIC_SAMPLER_DESC], flags: D3D
         .zip(&ranges)
         .map(|(&(seen, ref param), range)| {
             let (kind, value) = match *param {
-                Param::Constants { count } => (
+                Param::Constants { count, register, space } => (
                     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: WORDS_SPACE, Num32BitValues: count } },
+                    D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: register, RegisterSpace: space, Num32BitValues: count } },
                 ),
                 Param::View { kind, register, space, flags } => (kind, D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: register, RegisterSpace: space, Flags: flags } }),
                 Param::Table { .. } => (
@@ -827,6 +857,42 @@ pub(crate) mod tests {
         // Of two of a length the first; and both when one is not enough.
         assert_eq!(at(&with_buffers(VERTEX, 24, 7), &with_buffers(PIXEL, 24, 7)), (vec![true, false], 54));
         assert_eq!(at(&with_buffers(VERTEX, 20, 14), &with_buffers(PIXEL, 24, 14)), (vec![true, true], 60));
+    }
+
+    #[test]
+    fn nomesh_private_parameters_preserve_engine_bindings_and_spill_budget() {
+        let all = D3D12_SHADER_VISIBILITY_ALL.0;
+        let vertex = D3D12_SHADER_VISIBILITY_VERTEX.0;
+        let scratch = |seen, kind, count| Read { seen, kind, register: 251, space: 1, count };
+        let mesh = Data { stage: MESH, ..full() }.read().unwrap();
+        let producer = nomesh_producer(&mesh).unwrap();
+        let (params, samplers, _) = read_back(&producer.bytes);
+        assert_eq!(&params[..2], &[scratch(all, "u", 1), scratch(all, "constants", 1)]);
+        let plain = build(&[(Stage::Compute, &mesh)], false).unwrap();
+        let (expected, static_samplers, _) = read_back(&plain.bytes);
+        assert_eq!(params[2..], expected);
+        assert_eq!(samplers, static_samplers);
+        let stage = &producer.plan.stages[0];
+        assert_eq!(stage.stage, Stage::Mesh);
+        assert_eq!(stage.words.as_ref().unwrap().at, WordsAt::Constants { param: 2 });
+        assert_eq!(producer.plan.slot_entries, plain.plan.slot_entries);
+        assert_eq!(producer.plan.dwords, plain.plan.dwords + 3);
+
+        let pixel = full().read().unwrap();
+        let draw = nomesh_graphics(Some((Stage::Pixel, &pixel))).unwrap();
+        let (params, _, flags) = read_back(&draw.bytes);
+        assert_eq!(params[0], scratch(vertex, "t", 1));
+        assert_eq!(params[1..], read_back(&build(&[(Stage::Pixel, &pixel)], false).unwrap().bytes).0);
+        assert!(!flags.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS));
+        assert!(flags.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS));
+        assert_eq!(read_back(&nomesh_graphics(None).unwrap().bytes).0, [scratch(vertex, "t", 1)]);
+        assert_eq!(read_back(&nomesh_prep().unwrap().bytes).0,
+            [scratch(all, "t", 1), scratch(all, "u", 1), scratch(all, "constants", 3)]);
+
+        let full = with_buffers(MESH, 32, 16);
+        let spilled = nomesh_producer(&full).unwrap();
+        assert_eq!(spilled.plan.stages[0].words.as_ref().unwrap().at, WordsAt::View { param: 2 });
+        assert_eq!(spilled.plan.dwords, 37);
     }
 
     #[test]

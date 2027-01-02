@@ -94,6 +94,56 @@ fn shaders() -> [(u64, Vec<u8>); 2] {
 }
 
 #[test]
+fn nomesh_private_forms_validate_and_never_serialize_an_ms() {
+    let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let at = Folder::new("nomesh");
+    let out = at.0.join("render.pack");
+    let card = Card { no_mesh: true, ..CARD };
+    let programs = shaders();
+    let went = make(&programs, card, &at.0, &out, 1, None, &|_| Ok(()), &|_, _| {}).unwrap();
+    assert!(went.missing.is_empty(), "{:?}", went.missing);
+    assert_eq!((went.packed, went.joined, went.made[Stage::Mesh as usize]), (0, 0, 1));
+    let bytes = std::fs::read(out).unwrap();
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let mut found = BTreeSet::new();
+    #[cfg(windows)]
+    let mut validator = emit::validator::Validator::default_path()
+        .map(|p| emit::validator::Validator::load(Some(&p)).unwrap());
+    for row in bytes[HEAD as usize..].chunks_exact(ENTRY as usize).take(count as usize) {
+        let ((hash, stage, form), entry) = Entry::read(row.try_into().unwrap()).unwrap();
+        let start = entry.at as usize;
+        let payload = &bytes[start..start + entry.bindings as usize + entry.code as usize];
+        let (bindings, code) = payload.split_at(entry.bindings as usize);
+        assert_eq!(entry.mark, mark(bindings, code));
+        #[cfg(windows)]
+        if let Some(v) = &mut validator {
+            v.validate(&mut code.to_vec()).unwrap_or_else(|e| panic!("{stage:?}, form {form}: {e}"));
+        }
+        let dxil = Container::parse(code).unwrap().part(FourCC::DXIL).unwrap().data;
+        let model = u32::from_le_bytes(dxil[..4].try_into().unwrap());
+        match (stage, form) {
+            (Stage::Mesh, PRODUCER) => {
+                assert_eq!(hash, programs[0].0);
+                assert_eq!(model, 0x50066);
+                assert_eq!(&bindings[..8], b"VSH5\x06\0\0\0");
+            }
+            (Stage::Mesh, UNPACK) => {
+                assert_eq!(hash, programs[0].0);
+                assert_eq!(model, 0x10066);
+                let layout = larp_shader::nomesh::Layout::decode(bindings).unwrap();
+                assert_eq!((layout.max_vertices, layout.max_primitives, layout.vertex_rows), (32, 32, 4));
+            }
+            (Stage::Mesh, LINKED) => assert_eq!(model, 0x10066),
+            (Stage::Compute, PREP) => assert_eq!((hash, model), (0, 0x50066)),
+            (Stage::Pixel | Stage::Quad, USUAL) => assert_eq!(model, 0x66),
+            _ => panic!("unexpected {stage:?} form {form}"),
+        }
+        found.insert(form);
+    }
+    assert!(found.is_superset(&BTreeSet::from([PRODUCER, UNPACK, PREP, USUAL])));
+}
+
+#[test]
 fn native_pair_has_valid_packed_mesh_pixel_and_masked_pixel_code() {
     let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let at = Folder::new("packed");

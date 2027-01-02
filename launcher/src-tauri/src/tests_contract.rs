@@ -95,7 +95,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "lazyCommit": false, "copySlabTrim": false, "smartMipStream": true,
             "subrenderBalance": false, "inlineBindV2": false, "skipTaskYield": false,
             "dynamicBlocks": false, "hitchDetail": false,
-            "nativeRtTreeDistance": "auto", "nativeSteadyIndirectLight": false
+            "nativeRtTreeDistance": "auto", "nativeSteadyIndirectLight": false, "nativeNomesh": false
         }
     }"#,
     )

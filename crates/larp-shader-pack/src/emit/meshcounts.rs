@@ -74,7 +74,11 @@ impl Lower<'_> {
                 let void = self.s.t.void;
                 let (v, p) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives));
                 let c = self.cur;
-                self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+                if self.s.scratch.is_some() {
+                    self.scratch_counts(v, p);
+                } else {
+                    self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+                }
                 self.mesh_counted(c);
                 self.mesh_pre_cull(mesh, p, false);
             } else if self.mesh_mode.counts() {
@@ -92,7 +96,11 @@ impl Lower<'_> {
         match self.mesh_mode {
             MeshExact::Live => {
                 let void = self.s.t.void;
-                self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+                if self.s.scratch.is_some() {
+                    self.scratch_counts(v, p);
+                } else {
+                    self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+                }
                 self.mesh_counted(c);
                 // the culls of the primitives below the count, before any lane exports its own
                 self.mesh_pre_cull(mesh, p, true);

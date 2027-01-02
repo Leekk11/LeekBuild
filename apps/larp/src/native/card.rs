@@ -468,6 +468,8 @@ pub(crate) struct Can {
     binding: i32,
     tiles: i32,
     mesh: i32,
+    /// The emulation path is selected explicitly or because this adapter has no hardware mesh shaders.
+    no_mesh: bool,
     rays: i32,
     barriers: bool,
     in_place: bool,
@@ -492,11 +494,13 @@ impl Can {
         unsafe {
             let known = device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32).is_ok();
             let plain: D3D12_FEATURE_DATA_D3D12_OPTIONS = asked(device, D3D12_FEATURE_D3D12_OPTIONS);
+            let mesh = asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>(device, D3D12_FEATURE_D3D12_OPTIONS7).MeshShaderTier.0;
             Can {
                 model: if known { model.HighestShaderModel.0 } else { 0 },
                 binding: plain.ResourceBindingTier.0,
                 tiles: plain.TiledResourcesTier.0,
-                mesh: asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>(device, D3D12_FEATURE_D3D12_OPTIONS7).MeshShaderTier.0,
+                mesh,
+                no_mesh: no_mesh_for(mesh, std::env::var("LARP_NATIVE_NOMESH").ok().as_deref()),
                 rays: asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>(device, D3D12_FEATURE_D3D12_OPTIONS5).RaytracingTier.0,
                 barriers: asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>(device, D3D12_FEATURE_D3D12_OPTIONS12).EnhancedBarriersSupported.as_bool(),
                 in_place,
@@ -509,12 +513,27 @@ impl Can {
         self.rays >= D3D12_RAYTRACING_TIER_1_1.0
     }
 
+    /// Whether the selected adapter truthfully reports hardware mesh shader support.
+    pub(crate) fn has_mesh(&self) -> bool {
+        self.mesh >= D3D12_MESH_SHADER_TIER_1.0
+    }
+
+    /// Raw D3D12_OPTIONS7 tier, for diagnostics. Never adjusted to match the selected path.
+    pub(crate) fn mesh_tier(&self) -> i32 {
+        self.mesh
+    }
+
+    /// Whether to route mesh programs through the experimental compute/vertex emulation path.
+    pub(crate) fn no_mesh(&self) -> bool {
+        self.no_mesh
+    }
+
     pub(crate) fn lacks(&self) -> Vec<&'static str> {
         [
             (self.model >= D3D_SHADER_MODEL_6_6.0, "programs of shader model 6.6"),
             (self.binding >= D3D12_RESOURCE_BINDING_TIER_3.0, "room for a million views at once (resource binding tier 3)"),
             (self.tiles >= D3D12_TILED_RESOURCES_TIER_2.0, "memory filled in piece by piece (tiled resources tier 2)"),
-            (self.mesh >= D3D12_MESH_SHADER_TIER_1.0, "mesh shaders"),
+            (self.no_mesh || self.has_mesh(), "mesh shaders"),
             (self.barriers, "enhanced barriers"),
             (self.in_place, "memory the processor writes in place (GPU upload heaps)"),
         ]
@@ -522,6 +541,31 @@ impl Can {
         .filter(|(can, _)| !can)
         .map(|(_, what)| what)
         .collect()
+    }
+}
+
+/// How Native chooses between the default hardware mesh path and experimental emulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeMeshMode {
+    Auto,
+    Off,
+    Force,
+}
+
+fn native_mesh_mode(value: Option<&str>) -> NativeMeshMode {
+    match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => NativeMeshMode::Off,
+        "1" | "on" | "true" | "yes" => NativeMeshMode::Force,
+        // Unset, `auto`, and unknown values retain automatic capability-based selection.
+        _ => NativeMeshMode::Auto,
+    }
+}
+
+fn no_mesh_for(mesh_tier: i32, value: Option<&str>) -> bool {
+    match native_mesh_mode(value) {
+        NativeMeshMode::Auto => mesh_tier < D3D12_MESH_SHADER_TIER_1.0,
+        NativeMeshMode::Off => false,
+        NativeMeshMode::Force => true,
     }
 }
 
@@ -570,9 +614,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn nomesh_selection_does_not_change_the_hardware_tier_or_waive_other_requirements() {
+        let tier = D3D12_MESH_SHADER_TIER_1.0;
+        for value in [None, Some("auto"), Some("unknown")] {
+            assert!(no_mesh_for(0, value));
+            assert!(!no_mesh_for(tier, value));
+        }
+        for value in ["1", "on", "True", " YES "] {
+            assert!(no_mesh_for(tier, Some(value)) && no_mesh_for(0, Some(value)));
+        }
+        for value in ["0", "OFF", " false "] {
+            assert!(!no_mesh_for(0, Some(value)) && !no_mesh_for(tier, Some(value)));
+        }
+        let card = Can { model: 0x66, binding: 3, tiles: 2, mesh: 0, no_mesh: true, rays: 0, barriers: true, in_place: true };
+        assert!(card.no_mesh() && !card.has_mesh() && card.lacks().is_empty());
+        assert_eq!(card.mesh_tier(), 0);
+        assert_eq!(Can { no_mesh: false, ..card }.lacks(), ["mesh shaders"]);
+        assert_eq!(Can { barriers: false, ..card }.lacks(), ["enhanced barriers"]);
+    }
+
+    #[test]
     fn a_card_that_is_not_enough_is_told_all_it_lacks() {
         assert_eq!(Can::default().lacks().len(), 6);
-        let enough = Can { model: 0x66, binding: 3, tiles: 2, mesh: 10, rays: 11, barriers: true, in_place: true };
+        let enough = Can { model: 0x66, binding: 3, tiles: 2, mesh: 10, no_mesh: false, rays: 11, barriers: true, in_place: true };
         assert_eq!(enough.lacks(), Vec::<&str>::new());
         assert!(enough.traces());
         for rays in [0, 10] {
